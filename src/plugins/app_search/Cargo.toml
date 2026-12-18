@@ -1,0 +1,25 @@
+[package]
+name = "keyhelm-plugin-app-search"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "keyhelm_plugin_app_search"
+crate-type = ["cdylib"]
+
+[dependencies]
+keyhelm-plugin-api = { path = "../../../crates/plugin_api" }
+
+[dependencies.windows]
+version = "=0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+]

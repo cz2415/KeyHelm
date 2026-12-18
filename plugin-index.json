@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "plugins": [
+    {
+      "id": "app_search",
+      "name_zh": "应用搜索",
+      "name_en": "Application Search",
+      "description_zh": "在启动器里按应用名、拼音或首字母查找已安装的 Windows 应用并打开。按下 Alt 和 Ctrl 后松开，输入应用名，再按 Enter 启动。",
+      "description_en": "Find and open Windows apps by name, pinyin, or initials. Press and release Alt + Ctrl, type an app name, and press Enter to launch it.",
+      "publisher": "KeyHelm",
+      "keywords": "应用 软件 拼音 启动器 apps application launcher pinyin search",
+      "releases": [
+        {
+          "version": "0.1.0",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/app_search-0.1.0-windows-x64.zip"
+        }
+      ]
+    },
+    {
+      "id": "screen_search",
+      "name_zh": "屏幕标签",
+      "name_en": "Screen Labels",
+      "description_zh": "给屏幕上的控件和输入框贴字母标签，按字母即可点击或定位。在标签模式按 Tab 切换文字识别，按 G 进入九宫格定位。",
+      "description_en": "Put letter hints over controls and text fields. Press a hint to click or focus it, Tab to switch to screen text, or G to enter the grid.",
+      "publisher": "KeyHelm",
+      "keywords": "屏幕 控件 标签 文字识别 九宫格 OCR grid hints screen mouse",
+      "releases": [
+        {
+          "version": "0.1.0",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/screen_search-0.1.0-windows-x64.zip"
+        }
+      ]
+    },
+    {
+      "id": "mouse",
+      "name_zh": "键盘鼠标",
+      "name_en": "Keyboard Mouse",
+      "description_zh": "用键盘移动指针、点击、滚动和拖拽。默认按住右 Win 键，再用 W A S D 移动指针。",
+      "description_en": "Move the pointer, click, scroll, and drag from the keyboard. Hold Right Win and press W, A, S, or D to move the pointer.",
+      "publisher": "KeyHelm",
+      "keywords": "鼠标 指针 点击 拖拽 滚动 mouse keyboard click drag scroll pointer",
+      "releases": [
+        {
+          "version": "0.1.0",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/mouse-0.1.0-windows-x64.zip"
+        }
+      ]
+    },
+    {
+      "id": "remap",
+      "name_zh": "高级重映射",
+      "name_en": "Advanced Remapping",
+      "description_zh": "为按键序列、Leader 组合和双击触发绑定动作。也可以把组合键映射成按键、鼠标动作或常用程序。",
+      "description_en": "Map key sequences, Leader chords, and double taps to keystrokes, mouse actions, or programs.",
+      "publisher": "KeyHelm",
+      "keywords": "重映射 快捷键 双击 按键序列 leader hotkey remap shortcut double tap",
+      "releases": [
+        {
+          "version": "0.1.0",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/remap-0.1.0-windows-x64.zip"
+        }
+      ]
+    }
+  ]
+}

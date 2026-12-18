@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'plugin-index.json']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'plugin-index.json']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Fetch and test the locked workspace
+        shell: pwsh
+        run: |
+          cargo fetch --locked
+          cargo test --locked --offline --workspace

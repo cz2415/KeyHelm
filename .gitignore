@@ -1,0 +1,70 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Local runtime config
+KeyHelm.ini
+.env
+.env.*
+!.env.example
+
+# Local signing material
+*.pem
+*.key
+*.pfx
+*.p12
+
+# OS & temp files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+*.log
+*.swp
+*.swo
+*~
+
+# IDEs & editors
+.vscode/
+.idea/
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.fleet/
+.zed/
+.sublime-project
+.sublime-workspace
+
+# AI coding tools & agents
+.claude/
+.cursor/
+.cursorignore
+.cursorrules
+.windsurf/
+.windsurfrules
+.zcode/
+.codebuddy/
+.workbuddy/
+.codex/
+.agents/
+.omx/
+.aider*
+.continue/
+.cline/
+.roo/
+.roocode/
+.trae/
+.kiro/
+.qoder/
+.antigravity/
+.gemini/
+.opencode/
+.copilot/
+.github/copilot-instructions.md
+CLAUDE.md
+AGENTS.md
+GEMINI.md

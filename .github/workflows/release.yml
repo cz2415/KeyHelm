@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*', 'plugin-*-v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing host or official plugin tag
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'cz2415/KeyHelm'
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ format('refs/tags/{0}', inputs.release_tag || github.ref_name) }}
+          persist-credentials: false
+      - name: Fetch and test the locked workspace
+        shell: pwsh
+        run: |
+          cargo fetch --locked
+          cargo test --locked --offline --workspace
+      - name: Build release files
+        shell: pwsh
+        env:
+          KEYHELM_PLUGIN_SIGNING_KEY_PEM: ${{ secrets.KEYHELM_PLUGIN_SIGNING_KEY_PEM }}
+        run: |
+          ./scripts/build-github-release.ps1 -Tag $env:RELEASE_TAG -OutputDirectory (Join-Path $env:RUNNER_TEMP 'keyhelm-release')
+      - name: Publish and update the marketplace
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/publish-github-release.ps1 -Repository $env:GITHUB_REPOSITORY -OutputDirectory (Join-Path $env:RUNNER_TEMP 'keyhelm-release')

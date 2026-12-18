@@ -1,0 +1,11 @@
+[package]
+name = "keyhelm-plugin-mouse"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "keyhelm_plugin_mouse"
+crate-type = ["cdylib"]
+
+[dependencies]
+keyhelm-plugin-api = { path = "../../../crates/plugin_api" }

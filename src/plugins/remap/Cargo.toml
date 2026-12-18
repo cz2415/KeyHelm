@@ -1,0 +1,12 @@
+[package]
+name = "keyhelm-plugin-remap"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "keyhelm_plugin_remap"
+crate-type = ["cdylib"]
+
+[dependencies]
+keyhelm-plugin-api = { path = "../../../crates/plugin_api" }
