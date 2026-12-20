@@ -27,6 +27,7 @@ pub struct Mapping {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Steps(Vec<Step>),
+    Command(Arc<str>),
     Run(Arc<Run>),
     Plugin(Arc<crate::commands::PluginCommand>),
 }
@@ -67,12 +68,13 @@ impl Mapping {
     /// 普通命令绑定由宿主执行。Leader、双击和注入动作由重映射插件提供。
     pub fn is_command_binding(&self) -> bool {
         (matches!(&self.target, Target::Steps(steps) if matches!(steps.as_slice(), [Step::Builtin(_)]))
-            || matches!(self.target, Target::Plugin(_)))
+            || matches!(self.target, Target::Command(_) | Target::Plugin(_)))
             && !self.chord.leader && !self.chord.double
     }
 
     /// 动作里有内置模式时使用第一个模式，沿用快捷键的原有优先级。
     pub fn builtin(&self) -> Option<keys::Builtin> {
+        if let Target::Command(id) = &self.target { return crate::commands::mode_for_id(id); }
         if let Target::Plugin(command) = &self.target { return command.mode(); }
         let Target::Steps(steps) = &self.target else { return None };
         steps.iter().find_map(|step| match step {
@@ -85,10 +87,21 @@ impl Mapping {
         match &self.target { Target::Plugin(command) => Some(command), _ => None }
     }
 
+    /// 已迁移的绑定直接引用命令的完整标识。
+    pub fn command_id(&self) -> Option<&str> {
+        match &self.target { Target::Command(id) => Some(id), _ => None }
+    }
+
     /// 解析一条完整映射. 设置窗口和配置加载走同一套校验.
     pub fn parse(trigger: &str, action: &str, leader: Option<u16>, en: bool) -> Result<Self, String> {
         let (trigger, pass) = split_pass(trigger);
         let chord = keys::parse_chord(trigger, leader, en)?;
+        if let Some(id) = crate::commands::parse_binding(action) {
+            if pass && !crate::commands::is_user_id(id) {
+                return Err(keys::tr(en, "只有用户命令支持放行原键", "Only user commands can pass the original key through").into());
+            }
+            return Ok(Self { chord, target: Target::Command(Arc::from(id)), pass });
+        }
         if let Some(command) = crate::commands::PluginCommand::parse(action) {
             if pass { return Err(keys::tr(en, "插件命令不支持 [pass]", "Plugin commands do not support [pass]").into()); }
             return Ok(Self { chord, target: Target::Plugin(Arc::new(command)), pass });
@@ -183,7 +196,9 @@ fn find(t: &Table, key: u16, mods: u16, leader: bool) -> Option<usize> {
         }
         match m.target {
             Target::Steps(_) => keys::mod_classes(chord.mods) & !classes == 0,
-            Target::Run(_) | Target::Plugin(_) => {
+            // 官方模式命令沿用原 {keyhelm:...} 规则，允许额外按住修饰键。
+            Target::Command(_) if m.builtin().is_some() => keys::mod_classes(chord.mods) & !classes == 0,
+            Target::Command(_) | Target::Run(_) | Target::Plugin(_) => {
                 // 保留通用映射忽略主键所属类别的规则. 指定左右侧时还要排除该类别多余的另一侧.
                 let own = keys::mod_bit(key).unwrap_or(0);
                 let mut sided_classes = u16::from(keys::mod_classes(required_sides));
@@ -260,7 +275,7 @@ impl Remap {
             let Some(index) = find(table, event.key, event.mods, false) else { return Decision::Pass; };
             let mapping = &table.maps[index];
             if let Some(mode) = mapping.builtin() { return Decision::Mode { mode, fire: true }; }
-            return if mapping.plugin_command().is_some() { Decision::Run { index, fire: true } } else { Decision::Pass };
+            return if mapping.is_command_binding() { Decision::Run { index, fire: true } } else { Decision::Pass };
         };
         let context = (table, clock);
         let returned = unsafe { (api.event)(state, event, (&context as *const (&Table, F)).cast(), query::<F>, read_clock::<F>) };
@@ -295,7 +310,13 @@ unsafe extern "C" fn query<F>(context: *const c_void, key: u16, mods: u16, leade
         return wire::Rule { kind: wire::PASS, double: 0, index: 0 };
     };
     let mapping = &table.maps[index];
-    let kind = if mapping.builtin().is_some() { wire::MODE } else if matches!(mapping.target, Target::Run(_) | Target::Plugin(_)) { wire::RUN } else { wire::MAP };
+    let kind = if mapping.builtin().is_some() {
+        wire::MODE
+    } else if matches!(mapping.target, Target::Command(_) | Target::Run(_) | Target::Plugin(_)) {
+        wire::RUN
+    } else {
+        wire::MAP
+    };
     wire::Rule { kind, double: u8::from(mapping.chord.double), index }
 }
 

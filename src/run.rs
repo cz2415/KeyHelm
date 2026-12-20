@@ -59,6 +59,9 @@ mod tests {
 
     #[test]
     fn background_worker_starts_the_child_with_the_trigger_window() {
+        use crate::commands::{self, UserCommand};
+        use crate::config::Config;
+
         // 子进程只写一份临时文件, 无需启动界面或注入按键.
         let output = std::env::temp_dir().join(format!("KeyHelm-run-test-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&output);
@@ -69,7 +72,13 @@ mod tests {
                 "[IO.File]::WriteAllText('{quoted_path}', $env:KEYHELM_ACTION_HWND)"
             )],
         };
-        Invocation { run: Arc::new(run), foreground: 1234 }.submit();
+        // 经过启动器和快捷键共用的完整 ID 分发，再检查线程池收到的参数。
+        let mut cfg = Config::default();
+        let command = UserCommand { display_name: String::new(), run: Arc::new(run) };
+        cfg.save_user_command(None, "user.test-run", command, vec![]).unwrap();
+        let shared = crate::app::Shared::new(Duration::from_millis(16));
+        shared.set_config(Arc::new(cfg));
+        commands::submit(Arc::from("user.test-run"), shared, 1234);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if std::fs::read_to_string(&output).is_ok_and(|value| value == "1234") {

@@ -43,4 +43,10 @@ Authenticode 签名让 Windows 识别宿主 EXE 的发布者。以 `-Authenticod
 pwsh -NoProfile -File .\scripts\build-release.ps1 -AuthenticodeThumbprint '<证书指纹>' -AuthenticodeTimestampServer '<时间戳服务 URL>'
 ```
 
+若源码目录带 Windows 低完整性标签，在普通用户目录中生成本机运行版。这样启动的 KeyHelm 可以写入 `%APPDATA%\KeyHelm`。
+
+```powershell
+cargo build --release --offline --target-dir "$env:LOCALAPPDATA\KeyHelm-Dev\build"
+```
+
 EXE 和插件 ZIP 可以在同一次构建中分别签名。EXE 签名使用已有证书及系统信任链，插件包签名使用 `-SigningKeyPem` 指定的私钥。

@@ -7,10 +7,20 @@ KeyHelm lets you launch apps and control Windows from the keyboard. Press `Ctrl`
 ## Get started
 
 1. Open the [latest release](https://github.com/cz2415/KeyHelm/releases/latest) and download **KeyHelm.exe** from **Assets**. KeyHelm runs directly on Windows x64 and was tested on Windows 11.
-2. Double-click the EXE. To switch the interface to English, open **基本控制 → 界面语言**, choose **English**, and save. Open **Settings → Plugins → Marketplace**, select **Application search**, and click **Install**.
+2. Double-click the EXE to start KeyHelm in the system tray and show a running notification. Click the tray icon to open Settings. To switch the interface to English, open **基本控制 → 界面语言**, choose **English**, and save. Open **Settings → Plugins → Marketplace**, select **Application search**, and click **Install**.
 3. Press and release `Ctrl` + `Alt`, type part of an app name, and press `Enter` to launch it. Use `↑` and `↓` to move through the results.
 
-KeyHelm runs in the system tray when you close Settings. Click the tray icon to reopen Settings, or right-click it and choose **Exit** to stop KeyHelm.
+KeyHelm runs in the system tray when you close Settings. Click the tray icon to reopen Settings, or right-click it and choose **Exit** to stop KeyHelm. Use `KeyHelm.exe --background` for silent startup or `KeyHelm.exe settings` to open Settings directly.
+
+## Commands
+
+Open **Settings → Commands** to create a user command or add search aliases to a plugin command. Enter the program or path and its arguments separately. For a PowerShell script, enter `powershell.exe` and arguments such as `-NoProfile -File "D:\Scripts\task.ps1"`. Separate aliases with commas and choose **Save settings**.
+
+User command IDs such as `user.open-notes` are editable. Renaming a command updates its existing shortcuts. The optional **Display name** appears in search results and can use any language. Plugin command IDs, such as `screen_search/grid`, come from the plugin. Edit their aliases in KeyHelm.
+
+Type `@` in the launcher to list commands, then type their full name, display name, or an alias. An exact alias appears ahead of partial matches. Use `↑` and `↓` to select a result and `Enter` to run it. Command search works without the Application search plugin.
+
+Choose **Run command** in **Settings → Shortcuts** to bind a command to a shortcut, including Leader and double-tap shortcuts when Advanced remapping is enabled. Search by alias when selecting a command. KeyHelm saves its full name, so alias changes leave shortcuts valid. Existing shortcuts that start programs or run scripts are migrated to user commands.
 
 ## Official plugins
 

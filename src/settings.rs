@@ -37,6 +37,8 @@ use crate::hook;
 
 #[path = "settings_plugins.rs"]
 mod plugin_page;
+#[path = "settings_commands.rs"]
+mod command_page;
 
 /// 钩子录到了按键：wParam 是原始 VK（usize::MAX 表示取消），lParam 是左右修饰键和 Leader 标记。
 pub const WM_REC_DONE: u32 = WM_APP + 11;
@@ -82,13 +84,11 @@ const BT_SAVE: i32 = 230;
 const BT_CANCEL: i32 = 231;
 const BT_TAB_KEYS: i32 = 240;
 const BT_TAB_PLUGINS: i32 = 243;
-const BT_BROWSE: i32 = 245;
-const BT_SYNTAX: i32 = 246;
+const BT_TAB_COMMANDS: i32 = 244;
 const BT_REVERT: i32 = 247;
 const BT_CONFLICT: i32 = 248;
 const CB_KIND: i32 = 249;
 const CB_ACTION: i32 = 250;
-const ED_ARGS: i32 = 251;
 const ST_EDITOR_TITLE: i32 = 252;
 const ST_ACT_LABEL: i32 = 253;
 const ST_ARGS_LABEL: i32 = 254;
@@ -139,15 +139,15 @@ const MAP_ROW_H: i32 = 28;
 const MAP_VISIBLE_ROWS: i32 = 10;
 const EDITOR_X: i32 = 430;
 const EDITOR_W: i32 = W - PAD - EDITOR_X;
-const BROWSE_W: i32 = 78;
 const FIELD_H: i32 = 26;
 const GENERAL_FIELD_W: i32 = 154;
 
-const SHORTCUTS: usize = 0;
+pub(crate) const SHORTCUTS: usize = 0;
 const GENERAL: usize = 1;
 const APPEARANCE: usize = 2;
 const PLUGINS: usize = 3;
-const PAGE_COUNT: usize = 4;
+pub(crate) const COMMANDS: usize = 4;
+const PAGE_COUNT: usize = 5;
 const STATIC_LITERAL_TEXT: u32 = 0x80; // SS_NOPREFIX
 
 const FONTS: [&str; 8] =
@@ -170,7 +170,9 @@ struct Ui {
     page: usize,
     building: Option<usize>,
     pages: [Vec<HWND>; PAGE_COUNT],
+    commands: command_page::Editor,
     rows: Vec<MapRow>,
+    command_picks: Vec<String>,
     editing: Option<usize>,
     kind: Kind,
     dirty: bool,
@@ -300,21 +302,38 @@ pub fn translate(msg: &MSG) -> bool {
             match msg.wParam.0 {
                 0x53 => { save(h); return true; }
                 0x4e => {
-                    select_page(h, SHORTCUTS);
-                    new_map(h);
+                    if page == COMMANDS {
+                        command_page::new_command(h);
+                    } else {
+                        select_page(h, SHORTCUTS);
+                        new_map(h);
+                    }
                     return true;
                 }
                 0x09 => {
                     let backwards = GetKeyState(0x10) < 0;
                     let page = with_ui(|u| next_page(&u.draft.plugins, page, backwards)).unwrap_or(page);
                     select_page(h, page);
-                    let _ = SetFocus(Some(ctl(h, BT_TAB_KEYS + page as i32)));
+                    if with_ui(|u| u.page) == Some(page) {
+                        let _ = SetFocus(Some(ctl(h, BT_TAB_KEYS + page as i32)));
+                    }
                     return true;
                 }
                 _ => {}
             }
         }
-        plugin_page::translate(h, msg) || IsDialogMessageW(h, msg).as_bool()
+        if msg.hwnd == ctl(h, ED_ACT) && msg.message == WM_KEYDOWN && msg.wParam.0 == 0x28
+            && with_ui(|u| u.page == SHORTCUTS && u.kind == Kind::Command).unwrap_or(false)
+            && send(h, CB_ACTION, CB_GETCOUNT, 0, 0) > 0
+        {
+            let _ = SetFocus(Some(ctl(h, CB_ACTION)));
+            send(h, CB_ACTION, CB_SHOWDROPDOWN, 1, 0);
+            if send(h, CB_ACTION, CB_GETCURSEL, 0, 0) < 0 {
+                send(h, CB_ACTION, CB_SETCURSEL, 0, 0);
+            }
+            return true;
+        }
+        command_page::translate(h, msg) || plugin_page::translate(h, msg) || IsDialogMessageW(h, msg).as_bool()
     }
 }
 
@@ -329,8 +348,7 @@ pub(crate) fn apply_plugins(cfg: &Config) {
     if hwnd.is_invalid() { return; }
     unsafe {
         let Some((page, kind, en)) = with_ui(|u| (u.page, u.kind, u.draft.is_en())) else { return };
-        let main = primary_value(hwnd, kind, en);
-        let args = text(hwnd, ED_ARGS);
+        let main = text(hwnd, ED_ACT);
         let Some((speed, wait)) = with_ui(|u| {
             let (speed, wait) = u.applied_motion;
             u.applied_motion = (cfg.speed, cfg.leader_wait);
@@ -347,15 +365,15 @@ pub(crate) fn apply_plugins(cfg: &Config) {
         let (next, selection) = with_ui(|u| {
             let selection = u.editing.filter(|&index| !u.dirty && !binding_available(&u.draft, index))
                 .map(|_| (0..u.draft.maps.len()).find(|&index| binding_available(&u.draft, index)));
-            if !u.dirty && u.editing.is_none() && !kind_available(&u.draft.plugins, u.kind) {
+            if !u.dirty && u.editing.is_none() && !kind_available(&u.draft, u.kind) {
                 u.kind = default_kind(&u.draft.plugins);
             }
             (u.kind, selection)
         }).unwrap_or((kind, None));
         fill_kind_labels(hwnd, en);
         if let Some(index) = selection { load_editor(hwnd, index); }
-        else if next == kind { put_action(hwnd, kind, &main, &args, en); }
-        else { put_action(hwnd, next, "", "", en); }
+        else if next == kind { put_action(hwnd, kind, &main); }
+        else { put_action(hwnd, next, ""); }
         with_ui(|u| u.filling = false);
         let recording_disabled = with_ui(|u| u.rec.is_some_and(|(target, _)| {
             match target {
@@ -378,6 +396,7 @@ pub(crate) fn apply_plugins(cfg: &Config) {
         } else {
             refresh_tabs(hwnd);
             if page == PLUGINS { plugin_page::refresh(hwnd); }
+            if page == COMMANDS { command_page::refresh(hwnd); }
         }
     }
 }
@@ -511,7 +530,8 @@ unsafe fn create(draft: Config, offscreen: bool) -> Option<HWND> {
     UI.with(|u| *u.borrow_mut() = Some(Ui {
         applied_motion: (draft.speed, draft.leader_wait),
         font, small, heading, sc, brushes: Brushes::new(), draft, rec: None, texts: Vec::new(), page: SHORTCUTS,
-        building: None, pages: Default::default(), rows: Vec::new(), editing: None,
+        building: None, pages: Default::default(), commands: Default::default(), rows: Vec::new(),
+        command_picks: Vec::new(), editing: None,
         kind: Kind::Keys, dirty: false, filling: false, conflict: None,
     }));
     build(hwnd, en);
@@ -740,12 +760,10 @@ unsafe fn draw_combo_item(d: &DRAWITEMSTRUCT) {
     let _ = SelectObject(dc, HGDIOBJ(font.0));
     let pad = (8.0 * sc).round() as i32;
     let centered = closed && matches!(d.CtlID as i32, CB_LANG | CB_THEME);
-    let mut text_rect = RECT { left: r.left + pad, right: r.right - if centered { pad } else { pad / 2 }, ..r };
-    let _ = SetBkMode(dc, TRANSPARENT);
-    let _ = SetTextColor(dc, fg);
-    let mut w: Vec<u16> = label.encode_utf16().collect();
+    let text_rect = RECT { left: r.left + pad, right: r.right - if centered { pad } else { pad / 2 }, ..r };
     let align = if centered { DT_CENTER } else { DT_LEFT };
-    let _ = DrawTextW(dc, &mut w, &mut text_rect, align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    // 新建命令快捷键时没有选中项，空字段只绘制背景。
+    paint::draw_text(dc, text_rect, &label, fg, align | DT_END_ELLIPSIS);
     let _ = RestoreDC(dc, saved);
 }
 
@@ -841,7 +859,7 @@ unsafe fn small_text(hwnd: HWND, id: i32, x: i32, y: i32, w: i32, h: i32) -> HWN
 }
 
 unsafe fn build(hwnd: HWND, en: bool) {
-    for (i, spec) in [("快捷键", "Shortcuts"), ("基本控制", "Controls"), ("标签外观", "Label appearance"), ("插件", "Plugins")].into_iter().enumerate() {
+    for (i, spec) in [("快捷键", "Shortcuts"), ("基本控制", "Controls"), ("标签外观", "Label appearance"), ("插件", "Plugins"), ("命令管理", "Commands")].into_iter().enumerate() {
         soft_button(hwnd, en, BT_TAB_KEYS + i as i32, spec, Rect::wh(PAD + i as i32 * 118, 4, 112, TAB_RULE - 4));
     }
     for (page, build_page) in [
@@ -849,6 +867,7 @@ unsafe fn build(hwnd: HWND, en: bool) {
         (GENERAL, build_general),
         (APPEARANCE, build_appearance),
         (PLUGINS, plugin_page::build),
+        (COMMANDS, command_page::build),
     ] {
         with_ui(|u| u.building = Some(page));
         build_page(hwnd, en);
@@ -896,14 +915,11 @@ unsafe fn build_shortcuts(hwnd: HWND, en: bool) {
     }
     small_text(hwnd, ST_MAP_NOTE, EDITOR_X, 164, EDITOR_W, 30);
     label_id(hwnd, ST_KIND_LABEL, EDITOR_X, 199, 168, en, ("动作类型", "Action type"));
-    soft_button(hwnd, en, BT_SYNTAX, ("编辑语法", "Edit syntax"), Rect::wh(right - 104, 194, 104, 25));
     combo(hwnd, CB_KIND, EDITOR_X, 223, EDITOR_W, false);
     small_text(hwnd, ST_ACT_LABEL, EDITOR_X, 252, EDITOR_W, 19);
     edit(hwnd, ED_ACT, EDITOR_X, 272, EDITOR_W);
-    combo(hwnd, CB_ACTION, EDITOR_X, 272, EDITOR_W, true);
-    button_t(hwnd, en, "浏览…", "Browse…", BT_BROWSE, right - BROWSE_W, 272, BROWSE_W);
-    small_text(hwnd, ST_ARGS_LABEL, EDITOR_X, 304, EDITOR_W, 19);
-    edit(hwnd, ED_ARGS, EDITOR_X, 324, EDITOR_W);
+    combo(hwnd, CB_ACTION, EDITOR_X, 306, EDITOR_W, false);
+    small_text(hwnd, ST_ARGS_LABEL, EDITOR_X, 336, EDITOR_W, 19);
     small_text(hwnd, ST_MAP_ERR, EDITOR_X, 358, EDITOR_W, 38);
     small_text(hwnd, ST_EDITOR_EMPTY, EDITOR_X, 87, EDITOR_W, 60);
     soft_button(hwnd, en, BT_CONFLICT, ("编辑已有快捷键", "Edit existing shortcut"), Rect::wh(right - 156, 363, 156, 25));
@@ -1092,6 +1108,14 @@ unsafe fn refresh_tabs(hwnd: HWND) {
 /// 切换页签只隐藏或显示已有控件，保留当前未保存的编辑状态。
 unsafe fn select_page(hwnd: HWND, page: usize) {
     if with_ui(|u| page_available(&u.draft.plugins, page)) != Some(true) { return; }
+    let previous = with_ui(|u| u.page);
+    if page != COMMANDS && previous == Some(COMMANDS) && !command_page::commit(hwnd) {
+        return;
+    }
+    if page == COMMANDS && previous == Some(SHORTCUTS) {
+        // 命令页的删除检查使用当前快捷键草稿；仍可离开未填完的快捷键来创建命令。
+        let _ = commit_editor(hwnd);
+    }
     cancel_rec(hwnd);
     let Some(pages) = with_ui(|u| {
         u.page = page;
@@ -1106,18 +1130,19 @@ unsafe fn select_page(hwnd: HWND, page: usize) {
     }
     if page == SHORTCUTS {
         refresh_list(hwnd);
+        refresh_command_picks(hwnd);
         update_form(hwnd);
     }
     if page == GENERAL { refresh_general(hwnd); }
     if page == PLUGINS { plugin_page::enter(hwnd); }
+    if page == COMMANDS { command_page::refresh(hwnd); }
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
 /// 原地切换语言: 锁重绘再批量改文字, 不销毁窗口, 不闪烁.
 unsafe fn apply_lang(hwnd: HWND, en: bool) {
     let kind = with_ui(|u| { u.filling = true; u.kind }).unwrap_or(Kind::Keys);
-    let main = primary_value(hwnd, kind, !en);
-    let args = text(hwnd, ED_ARGS);
+    let main = text(hwnd, ED_ACT);
     let _ = SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(0)), Some(LPARAM(0)));
     let _ = SetWindowTextW(hwnd, if en { w!("KeyHelm Settings") } else { w!("KeyHelm 设置") });
     let items: Vec<_> = with_ui(|u| u.texts.clone()).unwrap_or_default();
@@ -1128,8 +1153,9 @@ unsafe fn apply_lang(hwnd: HWND, en: bool) {
     set_text(hwnd, ST_PATH, &format!("{}: {}", if en { "Config file" } else { "设置文件" }, config::path_label()));
     fill_kind_labels(hwnd, en);
     fill_theme_items(hwnd, en);
-    put_action(hwnd, kind, &main, &args, en);
+    put_action(hwnd, kind, &main);
     plugin_page::refresh(hwnd);
+    command_page::apply_lang(hwnd, en);
     with_ui(|u| u.filling = false);
     refresh_list(hwnd);
     update_form(hwnd);
@@ -1252,13 +1278,10 @@ unsafe fn fill_kind_labels(hwnd: HWND, en: bool) {
     // 隐藏原生自绘框后再重建，避免绘制正在释放的选中项。
     control_visible(hwnd, CB_KIND, false);
     send(hwnd, CB_KIND, CB_RESETCONTENT, 0, 0);
-    for &kind in &kinds {
+    for &kind in kinds {
         let (zh, eng) = match kind {
-            Kind::Keys => ("发送按键", "Send keys"),
-            Kind::Mouse => ("鼠标操作", "Mouse action"),
-            Kind::Program => ("运行程序", "Run a program"),
-            Kind::Command => ("插件命令", "Plugin command"),
-            Kind::Raw => ("配置语法", "Configuration syntax"),
+            Kind::Keys => ("映射按键", "Map keys"),
+            Kind::Command => ("执行命令", "Run command"),
         };
         let title = wide(keys::tr(en, zh, eng));
         send(hwnd, CB_KIND, CB_ADDSTRING, 0, title.as_ptr() as isize);
@@ -1269,153 +1292,129 @@ unsafe fn fill_kind_labels(hwnd: HWND, en: bool) {
     send(hwnd, ED_SEARCH, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
 }
 
-fn kind_available(plugins: &PluginSettings, kind: Kind) -> bool {
-    if kind == Kind::Command {
-        plugins.commands().next().is_some()
-    } else {
-        plugins.remap_enabled()
-    }
+fn kind_available(cfg: &Config, kind: Kind) -> bool {
+    cfg.plugins.remap_enabled() || (kind == Kind::Command && (
+        cfg.user_commands().next().is_some() || cfg.plugins.commands().next().is_some() ||
+            cfg.plugins.mode_enabled(keys::Builtin::Hints)))
 }
 
-fn editor_kinds(plugins: &PluginSettings) -> Vec<Kind> {
-    KINDS.into_iter().filter(|&kind| kind_available(plugins, kind)).collect()
+fn editor_kinds(plugins: &PluginSettings) -> &'static [Kind] {
+    if plugins.remap_enabled() { &KINDS } else { &[Kind::Command] }
 }
 
 fn default_kind(plugins: &PluginSettings) -> Kind {
     if plugins.remap_enabled() { Kind::Keys } else { Kind::Command }
 }
 
-/// 用运行时相同的条件隐藏停用插件的绑定，保留原始配置和编辑内容。
+/// 用运行时相同的条件隐藏停用插件的绑定。用户命令丢失时仍可修复对应规则。
 fn binding_available(cfg: &Config, index: usize) -> bool {
     let Some((trigger, raw)) = cfg.maps.get(index) else { return false };
     Mapping::parse(trigger, raw, cfg.leader, cfg.is_en()).map_or_else(
         |_| cfg.plugins.remap_enabled(),
-        |mapping| cfg.mapping_available(&mapping),
+        |mapping| cfg.mapping_available(&mapping) || missing_user_command(cfg, &mapping),
     )
 }
 
+fn missing_user_command(cfg: &Config, mapping: &Mapping) -> bool {
+    (cfg.plugins.remap_enabled() || mapping.is_command_binding()) &&
+        mapping.command_id().is_some_and(|id| crate::commands::is_user_id(id) && cfg.user_command(id).is_none())
+}
+
 fn editor_available(ui: &Ui) -> bool {
-    kind_available(&ui.draft.plugins, ui.kind)
-        && ui.editing.is_none_or(|index| binding_available(&ui.draft, index))
+    (ui.kind == Kind::Command || ui.draft.plugins.remap_enabled()) &&
+        ui.editing.map_or_else(|| kind_available(&ui.draft, ui.kind),
+            |index| binding_available(&ui.draft, index))
 }
 
-/// 从已启用插件的清单生成命令下拉。保留两个官方命令的既有语法，推荐键只作提示。
-fn action_picks(plugins: &PluginSettings, kind: Kind, en: bool) -> Vec<(String, String)> {
-    if kind == Kind::Command {
-        return plugins.commands().map(|(id, command)| {
-            let builtin = match (id, command.key.as_str()) {
-                ("screen_search", "grid") => Some("{keyhelm:grid}"),
-                ("screen_search", "open") => Some("{keyhelm:hints}"),
-                _ => None,
-            };
-            let value = builtin.map_or_else(|| format!("{{plugin:{id}/{}}}", command.key), str::to_owned);
-            let mut shown = if en { &command.label_en } else { &command.label_zh }.clone();
-            if let Some(shortcut) = &command.shortcut {
-                shown.push_str(keys::tr(en, " · 推荐 ", " · Suggested "));
-                shown.push_str(shortcut);
-            }
-            if builtin.is_none() {
-                // 同名命令在下拉里仍能还原成各自的插件和命令键。
-                shown.push_str(&format!(" ({id}/{})", command.key));
-            }
-            (value, shown)
-        }).collect();
+/// 搜索只负责选择，结果写入编辑框时永远使用完整标识。
+fn command_picks(query: &str) -> Vec<(String, String)> {
+    with_ui(|u| {
+        let rows = crate::commands::rows(&u.draft);
+        crate::commands::search(&rows, query).into_iter()
+            .filter(|row| row.available)
+            .map(|row| (row.id.clone(), format!("{} · {}", row.id, row.label)))
+            .collect()
+    }).unwrap_or_default()
+}
+
+unsafe fn refresh_command_picks(hwnd: HWND) {
+    if with_ui(|u| u.kind) != Some(Kind::Command) {
+        with_ui(|u| u.command_picks.clear());
+        return;
     }
-    if kind == Kind::Mouse {
-        return [
-            ("{mouse:left}", "左键单击", "Left click"),
-            ("{mouse:right}", "右键单击", "Right click"),
-            ("{mouse:middle}", "中键单击", "Middle click"),
-            ("{mouse:double}", "左键双击", "Double click"),
-            ("{mouse:wheel:1}", "滚轮向上", "Scroll up"),
-            ("{mouse:wheel:-1}", "滚轮向下", "Scroll down"),
-            ("{mouse:hwheel:1}", "滚轮向右", "Scroll right"),
-            ("{mouse:move:20,0}", "指针向右移动 20 像素", "Move pointer right by 20 px"),
-        ].into_iter().map(|(raw, zh, eng)| (raw.into(), keys::tr(en, zh, eng).into())).collect();
-    }
-    Vec::new()
-}
-
-fn pick_label<'a>(picks: &'a [(String, String)], token: &str) -> Option<&'a str> {
-    picks.iter().find(|(raw, _)| raw.eq_ignore_ascii_case(token.trim())).map(|(_, label)| label.as_str())
-}
-
-fn uses_action_combo(kind: Kind) -> bool {
-    matches!(kind, Kind::Command | Kind::Mouse)
-}
-
-/// 同一动作可在下拉中显示名称，保存时还原为原有配置语法。
-fn primary_value(hwnd: HWND, kind: Kind, en: bool) -> String {
-    if !uses_action_combo(kind) {
-        return text(hwnd, ED_ACT);
-    }
-    let shown = text(hwnd, CB_ACTION);
-    let picks = with_ui(|u| action_picks(&u.draft.plugins, kind, en)).unwrap_or_default();
-    picks.into_iter().find(|(_, label)| *label == shown).map_or(shown, |(raw, _)| raw)
-}
-
-unsafe fn put_action(hwnd: HWND, kind: Kind, value: &str, args: &str, en: bool) {
-    let Some((picks, i)) = with_ui(|u| {
-        let plugins = &u.draft.plugins;
-        (action_picks(plugins, kind, en), editor_kinds(plugins).iter().position(|&k| k == kind))
-    }) else { return };
-    send(hwnd, CB_KIND, CB_SETCURSEL, i.unwrap_or(usize::MAX), 0);
-    control_visible(hwnd, CB_ACTION, false);
+    let query = text(hwnd, ED_ACT);
+    let picks = command_picks(&query);
+    let visible = IsWindowVisible(ctl(hwnd, CB_ACTION)).as_bool();
+    // 原生自绘组合框在可见时重置条目会尝试绘制已释放的选中项。
+    if visible { control_visible(hwnd, CB_ACTION, false); }
     send(hwnd, CB_ACTION, CB_RESETCONTENT, 0, 0);
     for (_, label) in &picks {
         let label = wide(label);
         send(hwnd, CB_ACTION, CB_ADDSTRING, 0, label.as_ptr() as isize);
     }
-    if uses_action_combo(kind) {
-        set_text(hwnd, CB_ACTION, pick_label(&picks, value).unwrap_or(value));
-    } else {
-        set_text(hwnd, ED_ACT, value);
+    let at = picks.iter().position(|(id, _)| id == &query).unwrap_or(usize::MAX);
+    send(hwnd, CB_ACTION, CB_SETCURSEL, at, 0);
+    with_ui(|u| u.command_picks = picks.into_iter().map(|(id, _)| id).collect());
+    if visible { control_visible(hwnd, CB_ACTION, true); }
+}
+
+/// 从下拉选择别名命中的结果后，用完整标识替换搜索词。
+unsafe fn select_command(hwnd: HWND) {
+    let Some(at) = usize::try_from(send(hwnd, CB_ACTION, CB_GETCURSEL, 0, 0)).ok() else { return };
+    if let Some(id) = with_ui(|u| u.command_picks.get(at).cloned()).flatten() {
+        // 原生选择通知期间保留当前结果列表，避免重入下拉框的刷新。
+        with_ui(|u| u.filling = true);
+        set_text(hwnd, ED_ACT, &id);
+        with_ui(|u| u.filling = false);
+        edited(hwnd);
     }
-    set_text(hwnd, ED_ARGS, args);
+}
+
+unsafe fn put_action(hwnd: HWND, kind: Kind, value: &str) {
+    let Some(index) = with_ui(|u| editor_kinds(&u.draft.plugins).iter().position(|&k| k == kind)) else { return };
+    send(hwnd, CB_KIND, CB_SETCURSEL, index.unwrap_or(usize::MAX), 0);
+    set_text(hwnd, ED_ACT, value);
+    refresh_command_picks(hwnd);
 }
 
 unsafe fn control_visible(hwnd: HWND, id: i32, visible: bool) {
     let _ = ShowWindow(ctl(hwnd, id), if visible { SW_SHOWNA } else { SW_HIDE });
 }
 
-/// 只按当前类型展示相关字段，放行复选框对应外部动作的 [pass]。
+/// 仅在命令映射中显示结果选择器，用户命令保留原有的放行选项。
 unsafe fn update_form(hwnd: HWND) {
     let Some((SHORTCUTS, kind, en, editing, dirty, conflict, sc, rec, advanced, commands, editable)) =
         with_ui(|u| (u.page, u.kind, u.draft.is_en(), u.editing, u.dirty, u.conflict, u.sc, u.rec,
-            u.draft.plugins.remap_enabled(), kind_available(&u.draft.plugins, Kind::Command), editor_available(u)))
+            u.draft.plugins.remap_enabled(), kind_available(&u.draft, Kind::Command), editor_available(u)))
     else { return };
-    let action_combo = uses_action_combo(kind);
-    let program = kind == Kind::Program;
-    let external = program || (kind == Kind::Raw &&
-        keys::parse_run(&text(hwnd, ED_ACT), en).ok().flatten().is_some());
-    for id in [ST_EDITOR_TITLE, ST_TRIGGER_LABEL, ED_TRIG, BT_REC_TRIG, ST_MAP_NOTE, ST_ACT_LABEL, ST_ARGS_LABEL, ST_MAP_ERR] {
+    let command = kind == Kind::Command;
+    let external = command && crate::commands::is_user_id(text(hwnd, ED_ACT).trim());
+    for id in [ST_EDITOR_TITLE, ST_TRIGGER_LABEL, ED_TRIG, BT_REC_TRIG, ST_MAP_NOTE, ST_ACT_LABEL, ED_ACT, ST_ARGS_LABEL, ST_MAP_ERR] {
         control_visible(hwnd, id, editable);
     }
     for (id, visible) in [
         (BT_MAP_NEW, advanced || commands), (BT_MAP_MENU, advanced), (ST_EDITOR_EMPTY, !editable),
-        (CB_ACTION, editable && action_combo), (ED_ACT, editable && !action_combo), (BT_REVERT, dirty),
-        (CK_DOUBLE, editable && advanced), (CK_PASS, editable && advanced), (CB_KIND, editable && advanced),
-        (ST_KIND_LABEL, editable && advanced), (BT_BROWSE, editable && program), (ED_ARGS, editable && program),
-        (BT_SYNTAX, editable && advanced && kind != Kind::Raw), (BT_MAP_DEL, editable && editing.is_some()),
+        (CB_ACTION, editable && command), (BT_REVERT, dirty),
+        (CK_DOUBLE, editable && advanced), (CK_PASS, editable && external), (CB_KIND, editable && advanced),
+        (ST_KIND_LABEL, editable && advanced), (BT_MAP_DEL, editable && editing.is_some()),
         (BT_CONFLICT, editable && conflict.is_some()),
     ] {
         control_visible(hwnd, id, visible);
     }
     let px = |val: i32| (val as f32 * sc).round() as i32;
     for (id, y) in [
-        (ST_MAP_NOTE, if advanced { 164 } else { 223 }),
-        (ST_ACT_LABEL, if advanced { 252 } else { 144 }),
-        (CB_ACTION, if advanced { 272 } else { 164 }),
-        (ST_ARGS_LABEL, if advanced { 304 } else { 196 }),
+        (ST_MAP_NOTE, if advanced { 164 } else { 281 }),
+        (ST_ACT_LABEL, if advanced { 252 } else { 168 }),
+        (ED_ACT, if advanced { 272 } else { 188 }),
+        (CB_ACTION, if advanced { 306 } else { 222 }),
+        (ST_ARGS_LABEL, if advanced && command { 336 } else if advanced { 304 } else { 252 }),
     ] {
         let _ = SetWindowPos(ctl(hwnd, id), None, px(EDITOR_X), px(y), 0, 0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    let resize = |id, w, h| SetWindowPos(ctl(hwnd, id), None, 0, 0, px(w), px(h),
+    let _ = SetWindowPos(ctl(hwnd, ST_MAP_ERR), None, 0, 0,
+        px(if conflict.is_some() { EDITOR_W - 164 } else { EDITOR_W }), px(38),
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    let _ = resize(ED_ACT, if program { EDITOR_W - BROWSE_W - 8 } else { EDITOR_W }, FIELD_H);
-    let _ = resize(ST_MAP_ERR, if conflict.is_some() { EDITOR_W - 164 } else { EDITOR_W }, 38);
-    let _ = EnableWindow(ctl(hwnd, CK_PASS), external);
     let title = if editing.is_some() { keys::tr(en, "编辑快捷键", "Edit shortcut") } else { keys::tr(en, "新建快捷键", "New shortcut") };
     set_text(hwnd, ST_EDITOR_TITLE, title);
     if !editable {
@@ -1423,24 +1422,20 @@ unsafe fn update_form(hwnd: HWND) {
             keys::tr(en, "还有未完成的快捷键编辑。启用对应插件以继续，或撤销编辑。",
                 "A shortcut edit is pending. Enable its plugin to continue, or revert the edit.")
         } else {
-            keys::tr(en, "启用提供快捷键功能的插件后，可在此设置。",
-                "Enable a plugin with shortcut actions to configure them here.")
+            keys::tr(en, "请在「命令」中添加命令，或启用高级快捷键映射。",
+                "Add a command in Commands or enable advanced key remapping.")
         };
         set_text(hwnd, ST_EDITOR_EMPTY, note);
     }
-    set_text(hwnd, ST_ACT_LABEL, match kind {
-        Kind::Keys => keys::tr(en, "按键序列", "Key sequence"),
-        Kind::Mouse => keys::tr(en, "鼠标操作", "Mouse action"),
-        Kind::Program => keys::tr(en, "程序名或路径", "Program name or path"),
-        Kind::Command => keys::tr(en, "命令", "Command"),
-        Kind::Raw => keys::tr(en, "动作语法", "Action syntax"),
+    set_text(hwnd, ST_ACT_LABEL, if command {
+        keys::tr(en, "命令名或别名", "Command ID or alias")
+    } else {
+        keys::tr(en, "按键序列", "Key sequence")
     });
-    set_text(hwnd, ST_ARGS_LABEL, match kind {
-        Kind::Keys => keys::tr(en, "例：Home Shift+End Delete", "Example: Home Shift+End Delete"),
-        Kind::Mouse => keys::tr(en, "可选择常用动作，或输入 {mouse:wheel:2} 等语法。", "Choose an action or enter syntax such as {mouse:wheel:2}."),
-        Kind::Program => keys::tr(en, "参数（可选）", "Arguments (optional)"),
-        Kind::Command => keys::tr(en, "安装并启用对应的插件后生效。", "The command works while its plugin is installed and enabled."),
-        Kind::Raw => keys::tr(en, "直接编辑 KeyHelm.ini 的动作部分，例如 Home {mouse:left}。", "Edit the action as written in KeyHelm.ini, e.g. Home {mouse:left}."),
+    set_text(hwnd, ST_ARGS_LABEL, if command {
+        keys::tr(en, "可按 ↓ 选择结果。保存时使用完整命令名。", "Press ↓ to choose a result. Shortcuts store the full command ID.")
+    } else {
+        keys::tr(en, "例：Home Shift+End Delete", "Example: Home Shift+End Delete")
     });
     set_text(hwnd, ST_MAP_NOTE, if rec.is_some_and(|(id, _)| id == ED_TRIG) {
         keys::tr(en, "按下要绑定的组合，或点击「取消录制」。", "Press the shortcut to record it, or click Cancel.")
@@ -1461,23 +1456,27 @@ unsafe fn refresh_list(hwnd: HWND) {
     let Some((en, count, at)) = with_ui(|u| {
         let en = u.draft.is_en();
         let leader = u.draft.leader;
-        let commands = action_picks(&u.draft.plugins, Kind::Command, en);
+        let commands = crate::commands::rows(&u.draft);
         u.rows = u.draft.maps.iter().enumerate().filter_map(|(index, (trigger, raw))| {
             let (trigger_label, pass, invalid) = match Mapping::parse(trigger, raw, leader, en) {
-                Ok(mapping) if u.draft.mapping_available(&mapping) => {
+                Ok(mapping) if u.draft.mapping_available(&mapping) || missing_user_command(&u.draft, &mapping) => {
                     let mut chord = mapping.chord;
                     chord.double = false;
                     let mut name = keys::chord_label(&chord, leader, en);
                     if mapping.chord.double {
                         name.push_str(" ×2");
                     }
-                    (name, mapping.pass, false)
+                    (name, mapping.pass, missing_user_command(&u.draft, &mapping))
                 }
                 Err(_) if u.draft.plugins.remap_enabled() => (trigger.clone(), false, true),
                 _ => return None,
             };
-            let action = pick_label(&commands, raw).map_or_else(|| action::summary(raw, en), str::to_owned);
-            let haystack = format!("{trigger} {trigger_label} {action} {raw}").to_lowercase().replace('+', " ");
+            let id = crate::commands::parse_binding(raw);
+            let command = commands.iter().find(|row| Some(row.id.as_str()) == id);
+            let (action, aliases) = command.map_or_else(|| (action::summary(raw, en), String::new()), |row| {
+                (format!("{} · {}", row.id, row.label), row.aliases.join(" "))
+            });
+            let haystack = format!("{trigger} {trigger_label} {action} {raw} {aliases}").to_lowercase().replace('+', " ");
             query.split_whitespace().all(|term| haystack.contains(term))
                 .then_some(MapRow { index, trigger: trigger_label, action, pass, invalid })
         }).collect();
@@ -1525,21 +1524,22 @@ unsafe fn load_editor(hwnd: HWND, index: Option<usize>) {
         u.conflict = None;
         (index.and_then(|i| u.draft.maps.get(i).cloned()), u.draft.is_en(), default_kind(&u.draft.plugins))
     }) else { return };
-    let (trigger, pass, double, kind, main, args) = match mapping {
+    let (trigger, pass, double, kind, main) = match mapping {
         Some((trigger, raw)) => {
             let (trigger, pass) = remap::split_pass(&trigger);
             let short = trigger.strip_suffix("*2");
-            let (kind, main, args) = action::decode(&raw, en);
-            (short.unwrap_or(trigger).to_string(), pass, short.is_some(), kind, main, args)
+            let (kind, main) = action::decode(&raw, en);
+            (short.unwrap_or(trigger).to_string(), pass, short.is_some(), kind, main)
         }
-        None => (String::new(), false, false, default, String::new(), String::new()),
+        None => (String::new(), false, false, default, String::new()),
     };
     set_text(hwnd, ED_TRIG, &trigger);
     set_check(hwnd, CK_DOUBLE, double);
     set_check(hwnd, CK_PASS, pass);
-    put_action(hwnd, kind, &main, &args, en);
+    with_ui(|u| u.kind = kind);
+    put_action(hwnd, kind, &main);
     set_text(hwnd, ST_MAP_ERR, "");
-    with_ui(|u| { u.kind = kind; u.filling = false; });
+    with_ui(|u| u.filling = false);
     update_form(hwnd);
 }
 
@@ -1566,7 +1566,9 @@ fn trigger_text(hwnd: HWND) -> String {
     let (trigger, inline_pass) = remap::split_pass(input.trim());
     let no_double = trigger.strip_suffix("*2");
     let double = no_double.is_some() || checked(hwnd, CK_DOUBLE);
-    let pass = inline_pass || checked(hwnd, CK_PASS);
+    let user_command = with_ui(|u| u.kind) == Some(Kind::Command) &&
+        crate::commands::is_user_id(text(hwnd, ED_ACT).trim());
+    let pass = inline_pass || (user_command && checked(hwnd, CK_PASS));
     format!("{}{}{}", no_double.unwrap_or(trigger), if double { "*2" } else { "" }, if pass { " [pass]" } else { "" })
 }
 
@@ -1607,8 +1609,17 @@ unsafe fn commit_editor(hwnd: HWND) -> bool {
     }
     let trigger = trigger_text(hwnd);
     let result = keys::parse_chord(remap::split_pass(&trigger).0, leader, en).and_then(|chord| {
-        let act = action::encode(kind, &primary_value(hwnd, kind, en), &text(hwnd, ED_ARGS), en)?;
-        Mapping::parse(&trigger, &act, leader, en).map(|mapping| (chord, mapping.pass, act))
+        let act = action::encode(kind, &text(hwnd, ED_ACT), en)?;
+        let mapping = Mapping::parse(&trigger, &act, leader, en)?;
+        if let Some(id) = mapping.command_id() {
+            if with_ui(|u| crate::commands::available(&u.draft, id)) != Some(true) {
+                return Err(keys::tr(en, "找不到此命令，请输入已启用命令的完整名称", "Command unavailable. Enter the full ID of an enabled command.").into());
+            }
+        }
+        if with_ui(|u| u.draft.mapping_available(&mapping)) != Some(true) {
+            return Err(keys::tr(en, "此组合需要高级快捷键映射插件", "This shortcut requires the advanced remapping plugin").into());
+        }
+        Ok((chord, mapping.pass, act))
     });
     let (chord, pass, act) = match result {
         Ok(result) => result,
@@ -1680,55 +1691,14 @@ unsafe fn map_del(hwnd: HWND) {
     refresh_list(hwnd);
 }
 
+/// 切换两种动作类型时清空旧目标，保留已录制的触发键。
 unsafe fn change_kind(hwnd: HWND, kind: Kind) {
-    let Some((previous, en, kinds)) = with_ui(|u| (u.kind, u.draft.is_en(), editor_kinds(&u.draft.plugins))) else { return };
-    if kind == previous {
-        return;
-    }
-    let current = primary_value(hwnd, previous, en);
-    let arguments = text(hwnd, ED_ARGS);
-    let (main, args) = if kind == Kind::Raw {
-        match action::encode(previous, &current, &arguments, en) {
-            Ok(raw) => (raw, String::new()),
-            Err(err) if previous == Kind::Program && !current.trim().is_empty() => {
-                set_text(hwnd, ST_MAP_ERR, &err);
-                send(hwnd, CB_KIND, CB_SETCURSEL, kinds.iter().position(|&k| k == previous).unwrap_or(usize::MAX), 0);
-                return;
-            }
-            Err(_) => (current, String::new()),
-        }
-    } else if previous == Kind::Raw {
-        let (decoded, main, args) = action::decode(&current, en);
-        if decoded == kind { (main, args) } else { (String::new(), String::new()) }
-    } else {
-        (String::new(), String::new())
-    };
+    if with_ui(|u| u.kind) == Some(kind) { return; }
     with_ui(|u| { u.kind = kind; u.filling = true; });
-    put_action(hwnd, kind, &main, &args, en);
-    if matches!(kind, Kind::Keys | Kind::Mouse | Kind::Command) {
-        set_check(hwnd, CK_PASS, false);
-    }
+    put_action(hwnd, kind, "");
+    set_check(hwnd, CK_PASS, false);
     with_ui(|u| u.filling = false);
     edited(hwnd);
-}
-
-unsafe fn browse_action(hwnd: HWND) {
-    let Some((kind, en)) = with_ui(|u| (u.kind, u.draft.is_en())) else { return };
-    if kind != Kind::Program { return; }
-    let filter = wide(keys::tr(en, "可执行文件 (*.exe)\0*.exe\0所有文件\0*.*\0", "Executables (*.exe)\0*.exe\0All files\0*.*\0"));
-    let title = wide(keys::tr(en, "选择要运行的程序", "Choose a program to run"));
-    let mut path = vec![0u16; 32768];
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32, hwndOwner: hwnd,
-        lpstrFilter: PCWSTR(filter.as_ptr()), lpstrTitle: PCWSTR(title.as_ptr()), nFilterIndex: 1,
-        lpstrFile: PWSTR(path.as_mut_ptr()), nMaxFile: path.len() as u32,
-        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-        ..Default::default()
-    };
-    if GetOpenFileNameW(&mut dialog).as_bool() {
-        let end = path.iter().position(|&ch| ch == 0).unwrap_or(path.len());
-        set_text(hwnd, ED_ACT, &String::from_utf16_lossy(&path[..end]));
-    }
 }
 
 /// 将恢复默认放在「更多」菜单中，替换结果先留在窗口草稿。
@@ -1847,6 +1817,10 @@ unsafe fn rec_done(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
 }
 
 unsafe fn save(hwnd: HWND) {
+    if !command_page::commit(hwnd) {
+        select_page(hwnd, COMMANDS);
+        return;
+    }
     collect(hwnd);
     if !text(hwnd, ST_CONFIG_ERR).is_empty() {
         select_page(hwnd, GENERAL);
@@ -1871,14 +1845,17 @@ unsafe fn save(hwnd: HWND) {
     }
     let cfg = cfg.with_installed_plugins();
     if let Err(e) = cfg.save() {
+        // 持久化失败时保留窗口和草稿，用户可修复写入条件后重试。
         let (t, c) = (
             wide(&format!(
-                "{}:\n{e}",
-                keys::tr(cfg.is_en(), "设置已经生效, 但是写不进设置文件", "The settings are in effect, but the file could not be written")
+                "{}\n\n{}\n{e}",
+                keys::tr(cfg.is_en(), "无法保存设置。编辑内容已保留，可以重试。", "Could not save settings. Your edits are still open for retry."),
+                config::path_label(),
             )),
             wide("KeyHelm"),
         );
         MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), MB_ICONERROR | MB_OK);
+        return;
     }
     hook::apply_config(Arc::new(cfg));
     let _ = DestroyWindow(hwnd);
@@ -1898,9 +1875,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             draw_control(hwnd, &*(lp.0 as *const DRAWITEMSTRUCT));
             LRESULT(1)
         }
-        WM_MEASUREITEM if matches!(wp.0 as i32, LB_MAPS | plugin_page::LIST) => {
+        WM_MEASUREITEM if matches!(wp.0 as i32, LB_MAPS | plugin_page::LIST | command_page::LIST) => {
             let item = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
-            let height = if wp.0 as i32 == LB_MAPS { MAP_ROW_H } else { plugin_page::ROW_H };
+            let height = match wp.0 as i32 {
+                LB_MAPS => MAP_ROW_H,
+                command_page::LIST => command_page::ROW_H,
+                _ => plugin_page::ROW_H,
+            };
             item.itemHeight = with_ui(|u| (height as f32 * u.sc).round() as u32).unwrap_or(height as u32);
             LRESULT(1)
         }
@@ -1925,8 +1906,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let p = paint::palette(theme);
             let _ = SetBkMode(dc, TRANSPARENT);
             let color = match GetDlgCtrlID(h) {
-                ST_MAP_ERR | ST_CONFIG_ERR => p.error,
-                ST_PATH | ST_MAP_NOTE | ST_MAP_COUNT | ST_ARGS_LABEL | ST_ACT_LABEL => p.muted,
+                ST_MAP_ERR | ST_CONFIG_ERR | command_page::ERROR => p.error,
+                ST_PATH | ST_MAP_NOTE | ST_MAP_COUNT | ST_ARGS_LABEL | ST_ACT_LABEL | command_page::SOURCE => p.muted,
                 _ => p.ink,
             };
             let _ = SetTextColor(dc, color);
@@ -1983,6 +1964,7 @@ unsafe fn command(hwnd: HWND, wp: WPARAM) {
     if with_ui(|u| u.filling).unwrap_or(true) {
         return;
     }
+    if command_page::command(hwnd, id, note) { return; }
     if plugin_page::command(hwnd, id, note) { return; }
     if note == EN_CHANGE && LIVE.contains(&id) {
         collect(hwnd);
@@ -1996,9 +1978,15 @@ unsafe fn command(hwnd: HWND, wp: WPARAM) {
         refresh_list(hwnd);
         return;
     }
-    if (note == EN_CHANGE && matches!(id, ED_TRIG | ED_ACT | ED_ARGS)) ||
-        (id == CB_ACTION && matches!(note, CBN_SELCHANGE | CBN_EDITCHANGE)) {
+    if note == EN_CHANGE && matches!(id, ED_TRIG | ED_ACT) {
+        if id == ED_ACT { refresh_command_picks(hwnd); }
         edited(hwnd);
+        return;
+    }
+    if id == CB_ACTION && (note == CBN_SELENDOK ||
+        (note == CBN_SELCHANGE && send(hwnd, CB_ACTION, CB_GETDROPPEDSTATE, 0, 0) == 0))
+    {
+        select_command(hwnd);
         return;
     }
     if id == CB_KIND && note == CBN_SELCHANGE {
@@ -2062,13 +2050,11 @@ unsafe fn command(hwnd: HWND, wp: WPARAM) {
         BT_REC_LAUNCHER => start_rec(hwnd, ED_LAUNCHER, true),
         BT_REC_TRIG => start_rec(hwnd, ED_TRIG, true),
         BT_MASK | BT_PILL | BT_TILE | BT_INK => pick(hwnd, id),
-        BT_TAB_KEYS..=BT_TAB_PLUGINS => select_page(hwnd, (id - BT_TAB_KEYS) as usize),
+        BT_TAB_KEYS..=BT_TAB_COMMANDS => select_page(hwnd, (id - BT_TAB_KEYS) as usize),
         CK_DOUBLE | CK_PASS => edited(hwnd),
         BT_MAP_NEW => new_map(hwnd),
         BT_MAP_DEL => map_del(hwnd),
         BT_MAP_MENU => map_menu(hwnd),
-        BT_BROWSE => browse_action(hwnd),
-        BT_SYNTAX => change_kind(hwnd, Kind::Raw),
         BT_REVERT => {
             cancel_rec(hwnd);
             load_editor(hwnd, with_ui(|u| u.editing).flatten());
@@ -2127,11 +2113,15 @@ unsafe fn draw_control(hwnd: HWND, d: &DRAWITEMSTRUCT) {
         plugin_page::draw_row(d, font, sc, palette);
         return;
     }
+    if id == command_page::LIST {
+        command_page::draw_row(d, font, sc, palette);
+        return;
+    }
     let label = text(hwnd, id);
     let style = match id {
-        BT_TAB_KEYS..=BT_TAB_PLUGINS => Button::Tab((id - BT_TAB_KEYS) as usize == page),
+        BT_TAB_KEYS..=BT_TAB_COMMANDS => Button::Tab((id - BT_TAB_KEYS) as usize == page),
         plugin_page::MARKETPLACE | plugin_page::INSTALLED => Button::Tab(plugin_page::tab_selected(id)),
-        BT_SAVE | BT_MAP_NEW | plugin_page::INSTALL => Button::Primary,
+        BT_SAVE | BT_MAP_NEW | plugin_page::INSTALL | command_page::NEW => Button::Primary,
         _ => Button::Secondary,
     };
     paint::button(d, &label, font, sc, style, palette);
@@ -2283,7 +2273,8 @@ mod tests {
         plugins.set_enabled("screen_search", false);
         assert_eq!(next_page(&plugins, GENERAL, false), PLUGINS);
         assert_eq!(next_page(&plugins, PLUGINS, true), GENERAL);
-        assert_eq!(next_page(&plugins, PLUGINS, false), SHORTCUTS);
+        assert_eq!(next_page(&plugins, PLUGINS, false), COMMANDS);
+        assert_eq!(next_page(&plugins, COMMANDS, false), SHORTCUTS);
         plugins.set_enabled("screen_search", true);
         assert_eq!(next_page(&plugins, GENERAL, false), APPEARANCE);
         assert_eq!(next_page(&plugins, PLUGINS, true), APPEARANCE);
@@ -2357,7 +2348,6 @@ mod tests {
 
             select_page(hwnd, SHORTCUTS);
             assert!(!visible(CB_KIND));
-            assert!(!visible(BT_SYNTAX));
             assert!(visible(BT_REVERT));
             assert_eq!(send(hwnd, LB_MAPS, LB_GETCOUNT, 0, 0), 0);
             assert_eq!(text(hwnd, ED_TRIG), "f21");
@@ -2387,9 +2377,8 @@ mod tests {
             assert!(!visible(CB_KIND));
             assert!(!visible(CK_DOUBLE));
             assert!(!visible(CK_PASS));
-            assert_eq!(send(hwnd, CB_ACTION, CB_GETCOUNT, 0, 0), 2);
-            assert_eq!(text(hwnd, CB_ACTION), "进入九宫格");
-            assert_eq!(primary_value(hwnd, Kind::Command, false), "{keyhelm:grid}");
+            assert_eq!(send(hwnd, CB_ACTION, CB_GETCOUNT, 0, 0), 1);
+            assert_eq!(text(hwnd, ED_ACT), "screen_search/grid");
             assert_eq!(with_ui(|u| u.draft.maps.clone()).unwrap(), original);
             let _ = DestroyWindow(hwnd);
         }
@@ -2402,27 +2391,50 @@ mod tests {
             let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
                 windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             );
-            let hwnd = create(Config::default(), true).expect("offscreen settings window");
+            let mut cfg = Config::default();
+            let script = crate::commands::UserCommand::from_fields("powershell.exe",
+                r#"-NoProfile -NonInteractive -File "D:\My Scripts\Switch-EnglishInput.ps1""#, false).unwrap();
+            cfg.save_user_command(None, "user.switch-input", script, vec!["英文输入".into()]).unwrap();
+            let hwnd = create(cfg, true).expect("offscreen settings window");
             let original = with_ui(|u| u.draft.maps.len()).unwrap();
             assert!(IsWindowVisible(ctl(hwnd, LB_MAPS)).as_bool());
             assert!(!IsWindowVisible(ctl(hwnd, ED_TRIGGER)).as_bool());
 
-            // 走录制结果、通用程序表单和 [pass] 的真实控件通知，不启动脚本。
-            assert_eq!(send(hwnd, CB_KIND, CB_GETCOUNT, 0, 0), 5);
+            // 走录制结果、别名选择和放行选项的控件通知，不执行命令。
+            assert_eq!(send(hwnd, CB_KIND, CB_GETCOUNT, 0, 0), 2);
             new_map(hwnd);
             start_rec(hwnd, ED_TRIG, true);
             rec_done(hwnd, WPARAM(0x1b), LPARAM(0));
             assert_eq!(text(hwnd, ED_TRIG), "esc");
-            change_kind(hwnd, Kind::Program);
-            set_text(hwnd, ED_ACT, "powershell.exe");
-            set_text(hwnd, ED_ARGS, r#"-NoProfile -NonInteractive -File "D:\My Scripts\Switch-EnglishInput.ps1""#);
+            // 让原生下拉框产生选择通知，再绘制还没有选中命令的空白字段。
+            send(hwnd, CB_KIND, WM_KEYDOWN, 0x28, 0);
+            assert_eq!(with_ui(|u| u.kind), Some(Kind::Command));
+            assert_eq!(send(hwnd, CB_ACTION, CB_GETCURSEL, 0, 0), -1);
+            let canvas = Canvas::new(300, FIELD_H).expect("offscreen combo bitmap");
+            let item = DRAWITEMSTRUCT {
+                CtlType: ODT_COMBOBOX,
+                CtlID: CB_ACTION as u32,
+                itemID: u32::MAX,
+                itemState: ODS_COMBOBOXEDIT,
+                hwndItem: ctl(hwnd, CB_ACTION),
+                hDC: canvas.hdc(),
+                rcItem: RECT { right: 300, bottom: FIELD_H, ..Default::default() },
+                ..Default::default()
+            };
+            let _ = SendMessageW(hwnd, WM_DRAWITEM, Some(WPARAM(CB_ACTION as usize)), Some(LPARAM(&item as *const _ as isize)));
+            set_text(hwnd, ED_ACT, "英文输入");
+            assert!(!commit_editor(hwnd), "an alias alone cannot be saved");
+            assert_eq!(send(hwnd, CB_ACTION, CB_GETCOUNT, 0, 0), 1);
+            send(hwnd, CB_ACTION, CB_SETCURSEL, 0, 0);
+            command(hwnd, WPARAM((CB_ACTION as usize) | ((CBN_SELENDOK as usize) << 16)));
+            assert_eq!(text(hwnd, ED_ACT), "user.switch-input");
             set_check(hwnd, CK_PASS, true);
             edited(hwnd);
             assert!(commit_editor(hwnd));
             let entry = with_ui(|u| u.draft.maps[original].clone()).unwrap();
             assert_eq!(entry.0, "esc [pass]");
-            assert_eq!(keys::parse_run(&entry.1, true).unwrap().unwrap().args[3], r"D:\My Scripts\Switch-EnglishInput.ps1");
-            set_text(hwnd, ED_SEARCH, "switch-english");
+            assert_eq!(entry.1, "{command:user.switch-input}");
+            set_text(hwnd, ED_SEARCH, "英文输入");
             assert_eq!(send(hwnd, LB_MAPS, LB_GETCOUNT, 0, 0), 1);
 
             new_map(hwnd);
@@ -2432,20 +2444,19 @@ mod tests {
             assert_eq!(with_ui(|u| u.conflict).flatten(), Some(original));
             command(hwnd, WPARAM(BT_CONFLICT as usize));
             assert_eq!(with_ui(|u| u.editing).flatten(), Some(original));
-            assert_eq!(with_ui(|u| u.kind), Some(Kind::Program));
-            assert_eq!(text(hwnd, ED_ACT), "powershell.exe");
-            assert!(text(hwnd, ED_ARGS).contains("-File"));
+            assert_eq!(with_ui(|u| u.kind), Some(Kind::Command));
+            assert_eq!(text(hwnd, ED_ACT), "user.switch-input");
             assert!(checked(hwnd, CK_PASS));
 
             new_map(hwnd);
             set_text(hwnd, ED_TRIG, "ctrl+f10");
-            change_kind(hwnd, Kind::Raw);
-            set_text(hwnd, ED_ACT, "{keyhelm:grid}");
+            change_kind(hwnd, Kind::Command);
+            set_text(hwnd, ED_ACT, "screen_search/grid");
             assert!(commit_editor(hwnd));
-            assert_eq!(with_ui(|u| u.draft.maps[original + 1].1.clone()).unwrap(), "{keyhelm:grid}");
+            assert_eq!(with_ui(|u| u.draft.maps[original + 1].1.clone()).unwrap(), "{command:screen_search/grid}");
             load_editor(hwnd, Some(original + 1));
             assert_eq!(with_ui(|u| u.kind), Some(Kind::Command));
-            assert_eq!(primary_value(hwnd, Kind::Command, false), "{keyhelm:grid}");
+            assert_eq!(text(hwnd, ED_ACT), "screen_search/grid");
             load_editor(hwnd, Some(original));
 
             select_page(hwnd, GENERAL);

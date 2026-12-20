@@ -1,16 +1,26 @@
 //! 设置文件位于 `%APPDATA%\KeyHelm\KeyHelm.ini`。
 //! 格式是最普通的 ini, 手改也行; 改完在托盘菜单里点"重新加载配置".
 
-use std::{collections::BTreeMap, fs};
+use std::{collections::{BTreeMap, BTreeSet}, fs};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
+use crate::commands::{self, UserCommand};
 use crate::keys;
 use crate::plugins::{PluginSettings, OFFICIAL};
 use crate::plugins::remap::Table;
 
 const FILE: &str = "KeyHelm.ini";
+
+/// 读完整命令段后统一校验，旧的动作类型只用于兼容旧配置。
+#[derive(Default)]
+struct CommandSection<'a> {
+    kind: Option<&'a str>,
+    action: Option<&'a str>,
+    aliases: Option<&'a str>,
+    name: Option<&'a str>,
+}
 
 /// 设置窗口和启动器的界面主题.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +65,9 @@ pub struct Config {
     pub plugins: PluginSettings,
     /// 各插件按 ID 隔离，卸载或升级时仍可恢复用户设置。
     plugin_values: BTreeMap<String, BTreeMap<String, String>>,
+    /// 本机命令和按完整 ID 保存的别名。插件卸载时保留其别名。
+    user_commands: BTreeMap<String, UserCommand>,
+    command_aliases: BTreeMap<String, Vec<String>>,
     /// Leader 键 (快捷键前缀). None 表示没有 leader.
     pub leader: Option<u16>,
     /// Leader 按住多少毫秒之后, 别的键才算快捷键. 打字快的时候空格还没松开下一个字母就按下去了,
@@ -130,6 +143,8 @@ impl Default for Config {
             launcher: Some(keys::Chord { mods: u16::from(keys::ALT), key: 0x11, ..Default::default() }),
             plugins: PluginSettings::default(),
             plugin_values: BTreeMap::new(),
+            user_commands: BTreeMap::new(),
+            command_aliases: BTreeMap::new(),
             leader: Some(0x20),
             leader_wait: 0,
             speed: 100,
@@ -182,6 +197,7 @@ impl Config {
 
     /// 把映射解析好, 解析不了的记到 `errors` 里 (原因用界面语言写).
     pub fn finish(mut self) -> Config {
+        self.migrate_command_bindings();
         let (mut table, mut errors) = Table::build(&self.maps, self.leader, self.is_en());
         // 停用的模式绑定留在配置中，在键盘匹配开始前从运行表移除。
         table.maps.retain(|map| self.mapping_available(map));
@@ -198,6 +214,119 @@ impl Config {
         self
     }
 
+    /// 旧运行、插件和单独模式动作换成稳定 ID；原触发键及参数完整保留。
+    fn migrate_command_bindings(&mut self) {
+        let en = self.is_en();
+        let mut reserved: BTreeSet<_> = self.maps.iter().filter_map(|(_, action)| {
+            commands::parse_binding(action).map(str::to_owned)
+        }).collect();
+        let mut next = 1;
+        for (_, action) in &mut self.maps {
+            if let Ok(Some(run)) = keys::parse_run(action, en) {
+                let id = loop {
+                    let id = format!("user.migrated-{next}");
+                    next += 1;
+                    if !self.user_commands.contains_key(&id) && !self.command_aliases.contains_key(&id)
+                        && reserved.insert(id.clone()) { break id; }
+                };
+                *action = format!("{{command:{id}}}");
+                self.user_commands.insert(id, UserCommand { display_name: String::new(), run: Arc::new(run) });
+            } else if let Some(plugin) = commands::PluginCommand::parse(action) {
+                *action = format!("{{command:{}/{}}}", plugin.plugin, plugin.key);
+            } else if action.starts_with('{') && commands::parse_binding(action).is_none() {
+                if let Ok(steps) = keys::parse_action(action, en) {
+                    match steps.as_slice() {
+                        [keys::Step::Builtin(keys::Builtin::Grid)] => *action = "{command:screen_search/grid}".into(),
+                        [keys::Step::Builtin(keys::Builtin::Hints)] => *action = "{command:screen_search/open}".into(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn user_commands(&self) -> impl Iterator<Item = (&str, &UserCommand)> {
+        self.user_commands.iter().map(|(id, command)| (id.as_str(), command))
+    }
+
+    pub(crate) fn user_command(&self, id: &str) -> Option<&UserCommand> {
+        self.user_commands.get(id)
+    }
+
+    pub(crate) fn command_aliases(&self, id: &str) -> &[String] {
+        self.command_aliases.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// 校验通过后更新草稿。改名时同时迁移命令、别名和引用其完整名称的快捷键。
+    pub(crate) fn save_user_command(&mut self, previous: Option<&str>, id: &str, mut command: UserCommand, aliases: Vec<String>) -> Result<(), String> {
+        let en = self.is_en();
+        if !commands::is_user_id(id) {
+            return Err(keys::tr(en, "完整命令名以 user. 开头，后接小写字母、数字、点、下划线或连字符。",
+                "Start the command ID with user. and use lowercase letters, digits, dots, underscores or hyphens.").into());
+        }
+        if !command.valid() {
+            return Err(keys::tr(en, "命令动作无效。", "The command action is invalid.").into());
+        }
+        let name = command.display_name.trim();
+        if name.chars().any(char::is_control) {
+            return Err(keys::tr(en, "显示名称只能填写一行文字。", "Enter a display name on one line.").into());
+        }
+        if name != command.display_name { command.display_name = name.into(); }
+        if previous.is_some_and(|previous| !self.user_commands.contains_key(previous)) {
+            return Err(keys::tr(en, "用户命令不存在。", "The user command does not exist.").into());
+        }
+        if previous != Some(id) && self.user_commands.contains_key(id) {
+            return Err(keys::tr(en, "此命令名已存在。", "This command ID already exists.").into());
+        }
+        self.set_command_aliases(id, aliases)?;
+        if let Some(previous) = previous.filter(|previous| *previous != id) {
+            self.user_commands.remove(previous);
+            self.command_aliases.remove(previous);
+            let binding = format!("{{command:{id}}}");
+            for (_, action) in &mut self.maps {
+                if commands::parse_binding(action) == Some(previous) {
+                    action.clone_from(&binding);
+                }
+            }
+        }
+        self.user_commands.insert(id.to_owned(), command);
+        Ok(())
+    }
+
+    /// 别名只作搜索用途，同一命令的大小写重复项保留第一条。
+    pub(crate) fn set_command_aliases(&mut self, id: &str, aliases: Vec<String>) -> Result<(), String> {
+        let en = self.is_en();
+        if !commands::valid_id(id) {
+            return Err(keys::tr(en, "完整命令名无效。", "The full command ID is invalid.").into());
+        }
+        let mut seen = BTreeSet::new();
+        let mut cleaned = Vec::new();
+        for alias in &aliases {
+            let alias = alias.trim();
+            if alias.contains([',', '，']) || alias.chars().any(char::is_control) {
+                return Err(keys::tr(en, "单个别名不能含逗号或控制字符。", "An alias cannot contain commas or control characters.").into());
+            }
+            if !alias.is_empty() && seen.insert(alias.to_lowercase()) { cleaned.push(alias.to_owned()); }
+        }
+        if cleaned.is_empty() { self.command_aliases.remove(id); }
+        else { self.command_aliases.insert(id.to_owned(), cleaned); }
+        Ok(())
+    }
+
+    /// 有快捷键引用时要求先解除绑定，避免删除后留下悬空动作。
+    pub(crate) fn remove_user_command(&mut self, id: &str) -> Result<(), String> {
+        if !self.user_commands.contains_key(id) {
+            return Err(keys::tr(self.is_en(), "用户命令不存在。", "The user command does not exist.").into());
+        }
+        if self.maps.iter().any(|(_, action)| commands::parse_binding(action) == Some(id)) {
+            return Err(keys::tr(self.is_en(), "此命令仍被快捷键使用，请先移除对应绑定。",
+                "This command is bound to a shortcut. Remove the shortcut binding first.").into());
+        }
+        self.user_commands.remove(id);
+        self.command_aliases.remove(id);
+        Ok(())
+    }
+
     /// 换映射的"恢复默认"用.
     pub fn default_maps() -> Vec<(String, String)> {
         DEFAULT_MAPS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
@@ -206,6 +335,7 @@ impl Config {
     /// 快捷键页与运行时使用相同的资格判断，停用只撤下规则。
     pub(crate) fn mapping_available(&self, mapping: &crate::plugins::remap::Mapping) -> bool {
         mapping.builtin().is_none_or(|mode| self.plugins.mode_enabled(mode))
+            && mapping.command_id().is_none_or(|id| crate::commands::available(self, id))
             && mapping.plugin_command().is_none_or(|command| self.plugins.command(&command.plugin, &command.key).is_some())
             && (self.plugins.remap_enabled() || mapping.is_command_binding())
     }
@@ -245,6 +375,7 @@ impl Config {
     pub fn from_text(text: &str) -> Config {
         let mut c = Config::default();
         let mut maps: Vec<(usize, (String, String))> = Vec::new();
+        let mut command_sections: BTreeMap<String, CommandSection<'_>> = BTreeMap::new();
         let mut section = String::new();
         for line in text.lines() {
             let line = line.trim();
@@ -366,6 +497,18 @@ impl Config {
                         maps.push((n, (trig.trim().to_string(), act.trim().to_string())));
                     }
                 }
+                (section, "kind" | "action" | "aliases" | "name") if section.starts_with("command.") => {
+                    let id = &section[8..];
+                    if commands::valid_id(id) {
+                        let fields = command_sections.entry(id.into()).or_default();
+                        match k.as_str() {
+                            "kind" => fields.kind = Some(v),
+                            "action" => fields.action = Some(v),
+                            "name" => fields.name = Some(v),
+                            _ => fields.aliases = Some(v),
+                        }
+                    }
+                }
                 (section, key) if section.starts_with("plugin.") => {
                     let id = &section[7..];
                     let value = v.strip_prefix('"').and_then(|value| value.strip_suffix('"')).unwrap_or(v);
@@ -379,6 +522,21 @@ impl Config {
         }
         maps.sort_by_key(|(n, _)| *n);
         c.maps = maps.into_iter().map(|(_, m)| m).collect();
+        for (id, fields) in command_sections {
+            let aliases = fields.aliases.and_then(|value| {
+                // 占位程序名让别名列表沿用参数解析和转义规则。
+                keys::parse_run(&format!("{{run:aliases {value}}}"), c.is_en()).ok().flatten().map(|run| run.args)
+            }).unwrap_or_default();
+            let _ = c.set_command_aliases(&id, aliases);
+            if commands::is_user_id(&id) && matches!(fields.kind, None | Some("program" | "script")) {
+                // 旧版已将脚本保存成解释器与参数，直接读取同一条运行命令。
+                if let Some(Ok(Some(run))) = fields.action.map(|action| keys::parse_run(action, c.is_en())) {
+                    let display_name = fields.name.filter(|name| !name.chars().any(char::is_control)).unwrap_or_default();
+                    let command = UserCommand { display_name: display_name.into(), run: Arc::new(run) };
+                    if command.valid() { c.user_commands.insert(id, command); }
+                }
+            }
+        }
         c.finish()
     }
 
@@ -435,6 +593,24 @@ impl Config {
                 s.push_str(&format!("{key} = \"{value}\"\n"));
             }
         }
+        let command_ids: BTreeSet<_> = self.user_commands.keys().chain(self.command_aliases.keys()).collect();
+        if !command_ids.is_empty() {
+            s.push_str(t("\n; 命令按完整名称保存。别名可搜索，含空格的别名用双引号括起来。\n",
+                "\n; Commands are stored by full ID. Quote aliases that contain spaces.\n"));
+        }
+        for id in command_ids {
+            s.push_str(&format!("\n[command.{id}]\n"));
+            if let Some(command) = self.user_command(id) {
+                if !command.display_name.is_empty() {
+                    s.push_str(&format!("name = {}\n", command.display_name));
+                }
+                s.push_str(&format!("action = {}\n", command.action_text()));
+            }
+            let aliases = self.command_aliases(id);
+            if !aliases.is_empty() {
+                s.push_str(&format!("aliases = {}\n", commands::argument_text(aliases)));
+            }
+        }
         s.push_str(&format!(
             "\n[mouse]\n{}\nspeed = {}\n\n[style]\n{}\n",
             t("; 按住移动键移动指针的速度, 100 是原速", "; cursor speed of the move layer, 100 = normal"),
@@ -461,16 +637,16 @@ impl Config {
              ; win/alt/ctrl/shift 匹配任一侧，lwin/rwin、lalt/ralt、lctrl/rctrl、lshift/rshift 指定一侧。\n\
              ; 动作是一串按键: Left / Ctrl+Space / Home Enter Up;\n\
              ; 鼠标: {mouse:left} {mouse:right} {mouse:middle} {mouse:double} {mouse:wheel:2} {mouse:hwheel:-1} {mouse:move:-20,0};\n\
-             ; KeyHelm 自己的功能: {keyhelm:hints} 贴标签, {keyhelm:grid} 网格.\n\
-             ; 运行外部程序: {run:程序 参数...}. 路径有空格就加双引号. 触发键末尾写 [pass] 可放行原键.\n",
+             ; 执行命令: {command:完整命令名}，例如 {command:screen_search/grid}。\n\
+             ; 用户命令的触发键末尾可写 [pass] 放行原键。\n",
             "\n[map]\n\
              ; shortcuts: trigger > action. A trigger is leader + modifiers + key (leader+shift+o), or other keys + leader (alt+leader),\n\
              ; or no leader at all (ctrl+j); leader+d*2 means two taps.\n\
              ; win/alt/ctrl/shift match either side. Use lwin/rwin, lalt/ralt, lctrl/rctrl, lshift/rshift for one side.\n\
              ; An action is a row of keys: Left / Ctrl+Space / Home Enter Up;\n\
              ; mouse: {mouse:left} {mouse:right} {mouse:middle} {mouse:double} {mouse:wheel:2} {mouse:hwheel:-1} {mouse:move:-20,0};\n\
-             ; KeyHelm's own modes: {keyhelm:hints} labels, {keyhelm:grid} grid.\n\
-             ; Run an external program with {run:program arguments...}. Quote paths with spaces. Add [pass] to forward the trigger key.\n",
+             ; Run a command with {command:full-id}, for example {command:screen_search/grid}.\n\
+             ; Add [pass] to a user command's trigger to forward the trigger key.\n",
         ));
         for (n, (trig, act)) in self.maps.iter().enumerate() {
             s.push_str(&format!("{} = {} > {}\n", n + 1, trig, act));
@@ -686,6 +862,77 @@ mod tests {
         assert!(c.errors.is_empty(), "{:?}", c.errors);
         let d = Config::from_text(&c.to_text());
         assert_eq!(c, d);
+    }
+
+    #[test]
+    fn user_commands_and_plugin_aliases_round_trip() {
+        let args = r#"-NoProfile -NonInteractive -File "D:\自动 操作\say}.PS1" -Name "中文 名" "" "a""b""#;
+        let mut cmd = UserCommand::from_fields("powershell.exe", args, true).unwrap();
+        cmd.display_name = "执行任务".into();
+        assert_eq!(cmd.fields(), ("powershell.exe", args.into()));
+        let mut cfg = Config::from_text(&format!(
+            "[plugins]\nscreen_search = false\n[command.user.say]\nkind = script\nname = 执行任务\naction = {{run:powershell.exe {args}}}\n"
+        ));
+        assert_eq!(cfg.user_command("user.say"), Some(&cmd));
+        cfg.save_user_command(Some("user.say"), "user.say", cmd.clone(), vec!["任务 脚本".into(), "Say".into(), "say".into()]).unwrap();
+        cfg.set_command_aliases("screen_search/grid", vec!["九宫格".into()]).unwrap();
+        cfg.maps.push(("ctrl+j".into(), "{command:user.say}".into()));
+        let mut cfg = cfg.finish();
+        assert_eq!(cfg.command_aliases("user.say"), ["任务 脚本", "Say"]);
+        assert!(cfg.to_text().contains("name = 执行任务\n"));
+        assert!(cfg.remove_user_command("user.say").is_err());
+        assert!(!cfg.to_text().contains("kind = script"));
+        assert_eq!(Config::from_text(&cfg.to_text()), cfg);
+        assert_eq!(cfg.user_command("user.say"), Some(&cmd));
+        assert!(cfg.table.maps.iter().any(|mapping| mapping.command_id() == Some("user.say")));
+        assert!(cfg.remove_user_command("screen_search/grid").is_err());
+        cfg.maps.clear();
+        cfg.remove_user_command("user.say").unwrap();
+        assert!(cfg.user_command("user.say").is_none());
+        assert!(cfg.command_aliases("user.say").is_empty());
+    }
+
+    #[test]
+    fn renaming_a_user_command_rewrites_exact_shortcut_references() {
+        let mut cfg = Config::from_text(
+            "[command.user.old]\naction = {run:notepad.exe}\naliases = 笔记\n\
+             [command.user.other]\naction = {run:calc.exe}\n\
+             [map]\n1 = f7 > {command:user.old}\n2 = leader+j*2 [pass] > {command:user.old}\n3 = f8 > {command:user.other}\n"
+        );
+        let command = cfg.user_command("user.old").unwrap().clone();
+        let before = cfg.clone();
+        assert!(cfg.save_user_command(Some("user.old"), "user.other", command.clone(), vec![]).is_err());
+        assert!(cfg.save_user_command(Some("user.old"), "user.notes", command.clone(), vec!["a,b".into()]).is_err());
+        assert_eq!(cfg, before);
+
+        cfg.save_user_command(Some("user.old"), "user.notes", command.clone(), vec!["笔记".into()]).unwrap();
+        let cfg = cfg.finish();
+        assert_eq!(cfg.maps, [
+            ("f7".into(), "{command:user.notes}".into()),
+            ("leader+j*2 [pass]".into(), "{command:user.notes}".into()),
+            ("f8".into(), "{command:user.other}".into()),
+        ]);
+        assert_eq!(cfg.table.maps.iter().filter(|mapping| mapping.command_id() == Some("user.notes")).count(), 2);
+        assert!(cfg.user_command("user.old").is_none());
+        assert!(cfg.command_aliases("user.old").is_empty());
+        assert_eq!(cfg.user_command("user.notes"), Some(&command));
+        assert_eq!(cfg.command_aliases("user.notes"), ["笔记"]);
+        assert_eq!(cfg, Config::from_text(&cfg.to_text()));
+    }
+
+    #[test]
+    fn legacy_migration_keeps_arguments_and_skips_occupied_ids() {
+        let old = r#"{run:powershell.exe -NoProfile -NonInteractive -File "D:\My Scripts\task.ps1" "value=>" ""}"#;
+        let cfg = Config::from_text(&format!(
+            "[command.user.migrated-1]\naction = {{run:notepad.exe}}\n[map]\n1 = f7 > {{command:user.migrated-2}}\n2 = f8*2 [pass] > {old}\n3 = f9 > {{plugin:grid/open}}"
+        ));
+        assert_eq!(cfg.maps[1], ("f8*2 [pass]".into(), "{command:user.migrated-3}".into()));
+        assert_eq!(cfg.maps[2].1, "{command:screen_search/grid}");
+        assert_eq!(cfg.user_command("user.migrated-1").unwrap().run.program, "notepad.exe");
+        assert!(cfg.user_command("user.migrated-2").is_none());
+        let migrated = cfg.user_command("user.migrated-3").unwrap();
+        assert_eq!(*migrated.run, keys::parse_run(old, true).unwrap().unwrap());
+        assert_eq!(cfg, Config::from_text(&cfg.to_text()));
     }
 
     #[test]

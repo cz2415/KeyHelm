@@ -13,7 +13,201 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::{config::Config, launcher, settings};
+use crate::{config::Config, keys::{self, Builtin, Run}, launcher, settings, tray};
+
+/// 用户命令通过指定的程序运行，程序路径和参数分别传递。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UserCommand {
+    /// 可选的界面标题。完整命令名继续负责快捷键绑定。
+    pub display_name: String,
+    pub run: Arc<Run>,
+}
+
+impl UserCommand {
+    /// 表单中路径独立填写，参数按旧配置的双引号规则解析。
+    pub fn from_fields(primary: &str, args: &str, en: bool) -> Result<Self, String> {
+        let primary = primary.trim();
+        if primary.is_empty() || primary.contains(['\r', '\n', '\0']) || args.contains(['\r', '\n', '\0']) {
+            return Err(keys::tr(en, "请输入单行路径和参数。", "Enter a path and arguments on one line.").into());
+        }
+        let mut action = String::from("{run:");
+        push_argument(&mut action, primary);
+        if !args.trim().is_empty() {
+            action.push(' ');
+            action.push_str(args.trim());
+        }
+        action.push('}');
+        let run = keys::parse_run(&action, en)?.expect("run action has a fixed prefix");
+        Ok(Self { display_name: String::new(), run: Arc::new(run) })
+    }
+
+    /// 表单显示完整的程序和参数，包括解释器接收的脚本路径。
+    pub fn fields(&self) -> (&str, String) {
+        (&self.run.program, argument_text(&self.run.args))
+    }
+
+    /// INI 保存程序和参数的实际值，原始引号、空参数和反斜杠均可往返。
+    pub fn action_text(&self) -> String {
+        let mut action = String::from("{run:");
+        push_argument(&mut action, &self.run.program);
+        for arg in &self.run.args {
+            action.push(' ');
+            push_argument(&mut action, arg);
+        }
+        action.push('}');
+        action
+    }
+
+    /// 本地编辑和手写 INI 共用同一项动作校验。
+    pub fn valid(&self) -> bool {
+        !self.run.program.trim().is_empty()
+            && !self.run.program.contains(['\r', '\n', '\0'])
+            && !self.run.args.iter().any(|arg| arg.contains(['\r', '\n', '\0']))
+    }
+}
+
+/// 与 `parse_run` 配对，保留空参数和有空格、引号、花括号的值。
+fn push_argument(output: &mut String, arg: &str) {
+    if arg.is_empty() || arg.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'}')) {
+        output.push('"');
+        for ch in arg.chars() {
+            if ch == '"' { output.push('"'); }
+            output.push(ch);
+        }
+        output.push('"');
+    } else {
+        output.push_str(arg);
+    }
+}
+
+pub(crate) fn argument_text(args: &[String]) -> String {
+    let mut output = String::new();
+    for arg in args {
+        if !output.is_empty() { output.push(' '); }
+        push_argument(&mut output, arg);
+    }
+    output
+}
+
+/// 可展示的命令由用户配置和已安装插件清单汇总，停用项仅出现在管理页。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommandRow {
+    pub id: String,
+    pub label: String,
+    pub source: String,
+    pub aliases: Vec<String>,
+    pub available: bool,
+    pub user: Option<UserCommand>,
+}
+
+/// 用户命令有固定前缀，与现有的插件 ID / 命令键分隔规则互斥。
+pub(crate) fn is_user_id(id: &str) -> bool {
+    id.strip_prefix("user.").is_some_and(|name| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
+fn plugin_parts(id: &str) -> Option<(&str, &str)> {
+    let (plugin, key) = id.split_once('/')?;
+    (crate::plugin_definition::valid_id(plugin) && crate::plugin_definition::valid_key(key)).then_some((plugin, key))
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    is_user_id(id) || plugin_parts(id).is_some()
+}
+
+/// 快捷键只存完整 ID。别名检索发生在选择器，解析时不参与。
+pub(crate) fn parse_binding(action: &str) -> Option<&str> {
+    let id = action.trim().strip_prefix("{command:")?.strip_suffix('}')?;
+    valid_id(id).then_some(id)
+}
+
+/// 屏幕模式仍在主线程开启，才能沿用触发窗口与按键状态。
+pub(crate) fn mode_for_id(id: &str) -> Option<Builtin> {
+    match id {
+        "screen_search/grid" => Some(Builtin::Grid),
+        "screen_search/open" => Some(Builtin::Hints),
+        _ => None,
+    }
+}
+
+pub(crate) fn available(cfg: &Config, id: &str) -> bool {
+    if is_user_id(id) { return cfg.user_command(id).is_some(); }
+    if let Some(mode) = mode_for_id(id) { return cfg.plugins.mode_enabled(mode); }
+    plugin_parts(id).is_some_and(|(plugin, key)| cfg.plugins.command(plugin, key).is_some())
+}
+
+/// 构建设置和搜索共用的条目，设置页也能编辑停用插件的别名。
+pub(crate) fn rows(cfg: &Config) -> Vec<CommandRow> {
+    let en = cfg.is_en();
+    let mut rows = Vec::new();
+    for (id, user) in cfg.user_commands() {
+        let path = &user.run.program;
+        let label = if user.display_name.is_empty() {
+            path.rsplit(['\\', '/']).next().unwrap_or(path)
+        } else {
+            &user.display_name
+        };
+        rows.push(CommandRow {
+            id: id.to_owned(), label: label.into(),
+            source: keys::tr(en, "用户", "User").into(), aliases: cfg.command_aliases(id).to_vec(),
+            available: true, user: Some(user.clone()),
+        });
+    }
+    for plugin in cfg.plugins.definitions() {
+        let source = if en { &plugin.name_en } else { &plugin.name_zh };
+        for command in &plugin.commands {
+            let id = format!("{}/{}", plugin.id, command.key);
+            rows.push(CommandRow {
+                label: if en { command.label_en.clone() } else { command.label_zh.clone() },
+                source: source.clone(), aliases: cfg.command_aliases(&id).to_vec(),
+                available: available(cfg, &id), id, user: None,
+            });
+        }
+        // 早期屏幕插件的扫描入口可用，即使其清单未声明 open。
+        if plugin.id == "screen_search" && !plugin.commands.iter().any(|command| command.key == "open") {
+            let id = "screen_search/open";
+            rows.push(CommandRow {
+                id: id.into(), label: keys::tr(en, "屏幕贴标签", "Label the screen").into(),
+                source: source.clone(), aliases: cfg.command_aliases(id).to_vec(),
+                available: available(cfg, id), user: None,
+            });
+        }
+    }
+    rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    rows
+}
+
+/// 完整 ID 和精确别名优先于前缀、分词匹配。同名别名保留所有命令。
+pub(crate) fn search<'a>(rows: &'a [CommandRow], query: &str) -> Vec<&'a CommandRow> {
+    let query = query.trim().to_lowercase();
+    let mut matches: Vec<_> = rows.iter().filter_map(|row| {
+        if query.is_empty() { return Some((0, row)); }
+        let label = row.label.to_lowercase();
+        let aliases: Vec<_> = row.aliases.iter().map(|alias| alias.to_lowercase()).collect();
+        let fields = || [row.id.as_str(), label.as_str()].into_iter().chain(aliases.iter().map(String::as_str));
+        let rank = if row.id == query || aliases.iter().any(|alias| alias == &query) { 0 }
+            else if label == query { 1 }
+            else if fields().any(|field| field.starts_with(&query)) { 2 }
+            else if query.split_whitespace().all(|word| fields().any(|field| field.contains(word))) { 3 }
+            else { return None };
+        Some((rank, row))
+    }).collect();
+    matches.sort_unstable_by(|(rank_a, a), (rank_b, b)| rank_a.cmp(rank_b).then_with(|| a.id.cmp(&b.id)));
+    matches.into_iter().map(|(_, row)| row).collect()
+}
+
+/// 用户命令和原生插件交给现有系统线程池，主线程只选择并派发动作。
+pub(crate) fn submit(id: Arc<str>, shared: Arc<crate::app::Shared>, foreground: isize) {
+    if is_user_id(&id) {
+        let run = shared.cfg.lock().unwrap().user_command(&id).map(|user| user.run.clone());
+        if let Some(run) = run { crate::run::Invocation { run, foreground }.submit(); }
+    } else if mode_for_id(&id).is_none() {
+        if let Some((plugin, key)) = plugin_parts(&id) {
+            Arc::new(PluginCommand { plugin: plugin.into(), key: key.into() }).submit(shared, foreground);
+        }
+    }
+}
 
 /// 可通过主线程消息队列调用的界面命令。
 #[repr(usize)]
@@ -21,6 +215,7 @@ use crate::{config::Config, launcher, settings};
 pub(crate) enum WindowCommand {
     OpenSettings = 0,
     OpenLauncher = 1,
+    NotifyRunning = 2,
 }
 
 impl WindowCommand {
@@ -29,6 +224,7 @@ impl WindowCommand {
         match value {
             0 => Some(Self::OpenSettings),
             1 => Some(Self::OpenLauncher),
+            2 => Some(Self::NotifyRunning),
             _ => None,
         }
     }
@@ -38,6 +234,7 @@ impl WindowCommand {
         match self {
             Self::OpenSettings => settings::open_entry(),
             Self::OpenLauncher => launcher::open(cfg),
+            Self::NotifyRunning => tray::notify_running(cfg.is_en()),
         }
     }
 }
@@ -53,8 +250,7 @@ pub(crate) enum AppTarget {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ResultCommand {
     Open(AppTarget),
-    Mode(crate::keys::Builtin),
-    Plugin(Arc<PluginCommand>),
+    Registered(Arc<str>),
 }
 
 impl ResultCommand {
@@ -62,7 +258,7 @@ impl ResultCommand {
     pub fn icon_target(&self) -> Option<&AppTarget> {
         match self {
             Self::Open(target) => Some(target),
-            Self::Mode(_) | Self::Plugin(_) => None,
+            Self::Registered(_) => None,
         }
     }
 
@@ -70,7 +266,7 @@ impl ResultCommand {
     pub fn execute(&self) -> bool {
         match self {
             Self::Open(target) => unsafe { open_target(target) },
-            Self::Mode(_) | Self::Plugin(_) => false,
+            Self::Registered(_) => false,
         }
     }
 }

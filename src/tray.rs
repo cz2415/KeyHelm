@@ -1,13 +1,14 @@
 //! 托盘图标 (主线程): 右下角一个键帽图标. 左键开设置, 右键出菜单 (设置 / 重新加载配置 / 退出).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::mem::size_of;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::gfx::{round_fill, round_frame, Canvas, Text, FONT_LABEL};
@@ -17,9 +18,18 @@ use crate::{hook, settings};
 /// 托盘图标给窗口发的消息 (lParam 是鼠标消息).
 const CALLBACK: u32 = WM_APP + 10;
 const TIP: &str = "KeyHelm";
-// 任务栏重新建好时系统会广播一个消息: 资源管理器重启之后要把图标重新加上. 它的消息号记在这里.
+const ICON_ID: u32 = 1;
+
+/// 记录主线程上的托盘窗口，以及 Explorer 重新创建任务栏时收到的消息。
+#[derive(Clone, Copy, Default)]
+struct TrayState {
+    hwnd: HWND,
+    icon: HICON,
+    taskbar: u32,
+}
+
 thread_local! {
-    static KEEP: RefCell<(isize, u32)> = RefCell::new((0, 0));
+    static KEEP: Cell<TrayState> = Cell::new(TrayState::default());
     static MENU: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -41,7 +51,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         return LRESULT(0);
     }
-    let taskbar = KEEP.with(|k| k.borrow().1);
+    let taskbar = KEEP.get().taskbar;
     if taskbar != 0 && msg == taskbar {
         add(hwnd);
         return LRESULT(0);
@@ -77,9 +87,12 @@ impl Tray {
                 None,
             )
             .ok()?;
-            let icon = icon(GetSystemMetrics(SM_CXSMICON).max(16))?;
+            let Some(icon) = icon(GetSystemMetrics(SM_CXSMICON).max(16)) else {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            };
             let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
-            KEEP.with(|k| *k.borrow_mut() = (icon.0 as isize, taskbar));
+            KEEP.set(TrayState { hwnd, icon, taskbar });
             add(hwnd);
             Some(Tray { hwnd, icon })
         }
@@ -89,9 +102,9 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         unsafe {
-            let nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() };
+            let nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: ICON_ID, ..Default::default() };
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            KEEP.with(|k| *k.borrow_mut() = (0, 0));
+            KEEP.set(TrayState::default());
             let _ = DestroyWindow(self.hwnd);
             let _ = DestroyIcon(self.icon);
         }
@@ -104,19 +117,38 @@ fn add(hwnd: HWND) {
         for (i, u) in TIP.encode_utf16().take(tip.len() - 1).enumerate() {
             tip[i] = u;
         }
-        let (icon, _) = KEEP.with(|k| *k.borrow());
         let nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
-            uID: 1,
+            uID: ICON_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: CALLBACK,
-            hIcon: HICON(icon as *mut _),
+            hIcon: KEEP.get().icon,
             szTip: tip,
             ..Default::default()
         };
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
+}
+
+/// 在已有托盘图标上显示运行提示，保留系统通知设置和前台窗口。
+pub(crate) fn notify_running(en: bool) {
+    let hwnd = KEEP.get().hwnd;
+    if hwnd.is_invalid() { return; }
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: ICON_ID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+        ..Default::default()
+    };
+    let body = crate::keys::tr(en, "KeyHelm 已在运行。点击托盘图标打开设置。", "KeyHelm is running. Click the tray icon to open Settings.");
+    for (dest, text) in [(nid.szInfoTitle.as_mut_slice(), TIP), (nid.szInfo.as_mut_slice(), body)] {
+        let limit = dest.len() - 1;
+        for (ch, value) in dest.iter_mut().take(limit).zip(text.encode_utf16()) { *ch = value; }
+    }
+    unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &nid); }
 }
 
 /// 左键: 开设置. 右键: 出菜单.

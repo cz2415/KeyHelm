@@ -40,6 +40,8 @@ const SIDEBAR_W: i32 = 292;
 pub(super) const DIVIDER: i32 = PAD + SIDEBAR_W + 14;
 const DETAIL_X: i32 = DIVIDER + 16;
 const DETAIL_W: i32 = W - PAD - DETAIL_X;
+const MARKET_INFO_H: i32 = 52;
+const INSTALLED_INFO_H: i32 = 22;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,7 +156,7 @@ pub(super) unsafe fn build(hwnd: HWND, en: bool) {
     );
     small_text(hwnd, CATALOG_STATUS, DETAIL_X, 57, 290, 22);
     heading(hwnd, TITLE, "", DETAIL_X, 98, DETAIL_W);
-    small_text(hwnd, INFO, DETAIL_X, 129, DETAIL_W, 52);
+    small_text(hwnd, INFO, DETAIL_X, 129, DETAIL_W, MARKET_INFO_H);
     add(
         hwnd,
         w!("STATIC"),
@@ -710,16 +712,17 @@ unsafe fn switch_tab(hwnd: HWND, tab: Tab) {
     send(hwnd, LIST, LB_SETCURSEL, usize::MAX, 0);
     let sc = with_ui(|ui| ui.sc).unwrap_or(1.0);
     let px = |value: i32| (value as f32 * sc).round() as i32;
-    let height = if tab == Tab::Installed { 214 } else { 252 };
-    let _ = SetWindowPos(
-        ctl(hwnd, LIST),
-        None,
-        0,
-        0,
-        px(SIDEBAR_W),
-        px(height),
-        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-    );
+    // 市场信息需要多行；已安装页只显示版本和状态，为下方操作按钮留出空间。
+    let (list_h, info_h) = match tab {
+        Tab::Marketplace => (252, MARKET_INFO_H),
+        Tab::Installed => (214, INSTALLED_INFO_H),
+    };
+    for (id, width, height) in [(LIST, SIDEBAR_W, list_h), (INFO, DETAIL_W, info_h)] {
+        let _ = SetWindowPos(
+            ctl(hwnd, id), None, 0, 0, px(width), px(height),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
     for id in [MARKETPLACE, INSTALLED] {
         let _ = InvalidateRect(Some(ctl(hwnd, id)), None, false);
     }
@@ -848,6 +851,7 @@ fn install(source: Source) -> Result<Completion, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::POINT;
 
     #[test]
     #[ignore = "opens the settings controls off screen without injecting input"]
@@ -888,9 +892,56 @@ mod tests {
             assert!(!IsWindowVisible(ctl(hwnd, DESCRIPTION)).as_bool());
             capture("plugin-installed-dark.png");
 
-            select_page(hwnd, GENERAL);
-            assert!(!IsWindowVisible(ctl(hwnd, LIST)).as_bool());
-            assert!(!IsWindowVisible(ctl(hwnd, UNINSTALL)).as_bool());
+            // Win32 仍将被兄弟控件盖住的按钮报告为可见，额外检查真实窗口边界。
+            let bounds = |id| {
+                let mut rect = RECT::default();
+                GetWindowRect(ctl(hwnd, id), &mut rect).unwrap();
+                rect
+            };
+            set_text(hwnd, SEARCH, "");
+            for id in ["app_search", "mouse", "remap", "mouse", "screen_search"] {
+                let index = panel(|panel| panel.rows.iter().position(|row| row.id == id)).flatten().unwrap();
+                send(hwnd, LIST, LB_SETCURSEL, index, 0);
+                assert!(command(hwnd, LIST, LBN_SELCHANGE));
+                assert_eq!(selection(hwnd).as_deref(), Some(id));
+                for button in [DISABLE, UNINSTALL] {
+                    assert!(IsWindowVisible(ctl(hwnd, button)).as_bool());
+                    assert!(bounds(INFO).bottom <= bounds(button).top, "plugin {id} covers button {button}");
+                }
+            }
+            assert!(command(hwnd, MARKETPLACE, BN_CLICKED));
+            let info = bounds(INFO);
+            let sc = with_ui(|ui| ui.sc).unwrap();
+            assert_eq!(info.bottom - info.top, (MARKET_INFO_H as f32 * sc).round() as i32);
+            assert!(command(hwnd, INSTALLED, BN_CLICKED));
+            assert!(bounds(INFO).bottom <= bounds(UNINSTALL).top);
+
+            set_text(hwnd, SEARCH, "mouse");
+            let check_actions = |enabled| {
+                let (visible, hidden) = if enabled { (DISABLE, ENABLE) } else { (ENABLE, DISABLE) };
+                assert!(!IsWindowVisible(ctl(hwnd, hidden)).as_bool());
+                for id in [visible, UNINSTALL] {
+                    let button = ctl(hwnd, id);
+                    assert!(IsWindowVisible(button).as_bool());
+                    let rect = bounds(id);
+                    let mut center = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+                    assert!(ScreenToClient(hwnd, &mut center).as_bool());
+                    assert_eq!(ChildWindowFromPointEx(hwnd, center, CWP_SKIPINVISIBLE), button);
+                }
+            };
+            for enabled in [false, true] {
+                // 只更新离屏窗口的插件状态，验证切页后恢复到正确而且可点击的操作按钮。
+                let mut updated = current_config();
+                updated.plugins.set_enabled("mouse", enabled);
+                apply_plugins(&updated);
+                check_actions(enabled);
+                select_page(hwnd, GENERAL);
+                assert!(!IsWindowVisible(ctl(hwnd, LIST)).as_bool());
+                assert!(!IsWindowVisible(ctl(hwnd, UNINSTALL)).as_bool());
+                select_page(hwnd, PLUGINS);
+                assert_eq!(selection(hwnd).as_deref(), Some("mouse"));
+                check_actions(enabled);
+            }
             let _ = DestroyWindow(hwnd);
         }
     }

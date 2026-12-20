@@ -5,9 +5,10 @@ use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED};
 use crate::config::Theme;
-use crate::settings::{FOOTER_TOP, MAP_DIVIDER, TAB_RULE};
+use crate::settings::{COMMANDS, FOOTER_TOP, MAP_DIVIDER, SHORTCUTS, TAB_RULE};
 
 pub const TRIGGER_COLUMN: i32 = 163;
+pub(super) const COMMAND_ALIAS_COLUMN: i32 = 225;
 
 /// 界面主题用到的全部颜色。字段含义按用途命名，浅色和深色各一份常量。
 #[derive(Clone, Copy)]
@@ -95,7 +96,7 @@ fn px(v: i32, sc: f32) -> i32 {
     (v as f32 * sc).round() as i32
 }
 
-/// 画窗口底色和分界线。快捷键页有列表和编辑器两栏。
+/// 画窗口底色和分界线。快捷键与命令页共用列表和编辑器的分隔线。
 pub fn background(dc: HDC, area: &RECT, sc: f32, page: usize, p: &Palette) {
     unsafe {
         let saved = SaveDC(dc);
@@ -104,7 +105,7 @@ pub fn background(dc: HDC, area: &RECT, sc: f32, page: usize, p: &Palette) {
             let y = px(y, sc);
             fill(dc, RECT { left: 0, top: y, right: area.right, bottom: y + 1 }, p.border);
         }
-        if page == 0 {
+        if matches!(page, SHORTCUTS | COMMANDS) {
             let x = px(MAP_DIVIDER, sc);
             fill(dc, RECT { left: x, top: px(TAB_RULE + 14, sc), right: x + 1, bottom: px(FOOTER_TOP - 12, sc) }, p.border);
         }
@@ -191,6 +192,28 @@ pub fn row(d: &DRAWITEMSTRUCT, trigger: &str, action: &str, font: HFONT, sc: f32
     }
 }
 
+/// 命令 ID 和别名分别省略，完整文字可在右侧表单中查看。
+pub(super) fn command_row(d: &DRAWITEMSTRUCT, id: &str, aliases: &str, font: HFONT, sc: f32, p: &Palette) {
+    let (dc, r) = (d.hDC, d.rcItem);
+    let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
+    unsafe {
+        let saved = SaveDC(dc);
+        fill(dc, r, if selected { p.selected } else { p.field });
+        fill(dc, RECT { top: r.bottom - 1, ..r }, p.row_border);
+        if selected {
+            fill(dc, RECT { right: r.left + px(3, sc), bottom: r.bottom - 1, ..r }, p.accent);
+        }
+        let _ = SelectObject(dc, HGDIOBJ(font.0));
+        let left = r.left + px(10, sc);
+        let split = r.left + px(COMMAND_ALIAS_COLUMN, sc);
+        let flags = DT_LEFT | DT_END_ELLIPSIS;
+        draw_text(dc, RECT { left, right: split - px(8, sc), ..r }, id, p.ink, flags);
+        draw_text(dc, RECT { left: split, right: r.right - px(8, sc), ..r }, aliases, p.muted, flags);
+        focus(d, inset(r, px(3, sc), px(1, sc)));
+        let _ = RestoreDC(dc, saved);
+    }
+}
+
 /// 插件行分两行显示名称和状态，保持原生列表的键盘焦点反馈。
 pub fn plugin_row(d: &DRAWITEMSTRUCT, name: &str, status: &str, font: HFONT, sc: f32, p: &Palette) {
     let (dc, r) = (d.hDC, d.rcItem);
@@ -226,8 +249,9 @@ unsafe fn round(dc: HDC, r: RECT, radius: i32, face: COLORREF, stroke: COLORREF)
 }
 
 /// 单行文本垂直居中，按列宽裁切，保留文字中的 &。
-unsafe fn draw_text(dc: HDC, mut r: RECT, label: &str, color: COLORREF, align: DRAW_TEXT_FORMAT) {
-    if r.right <= r.left || r.bottom <= r.top {
+pub(crate) unsafe fn draw_text(dc: HDC, mut r: RECT, label: &str, color: COLORREF, align: DRAW_TEXT_FORMAT) {
+    // 空文字无需绘制，也避免向 Win32 传递空切片的悬空指针。
+    if label.is_empty() || r.right <= r.left || r.bottom <= r.top {
         return;
     }
     let mut label: Vec<u16> = label.encode_utf16().collect();

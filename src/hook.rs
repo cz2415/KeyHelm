@@ -770,23 +770,34 @@ impl HookState {
     /// 按住只执行一次. 放行时等到释放主键才启动, 让前台应用先收到按下事件.
     fn run_key(&mut self, code: usize, index: usize, fire: bool) -> bool {
         let mapping = &self.cfg.table.maps[index];
-        if let Target::Plugin(command) = &mapping.target {
-            if fire { command.clone().submit(self.shared.clone(), unsafe { GetForegroundWindow() }.0 as isize); }
-            self.run_keys.push(RunKey { code, pass: false, on_release: None });
-            return true;
-        }
-        let Target::Run(run) = &mapping.target else { return false };
-        let mut invocation = fire.then(|| Invocation {
-            run: run.clone(),
-            foreground: unsafe { GetForegroundWindow() }.0 as isize,
-        });
-        if !mapping.pass {
-            if let Some(invocation) = invocation.take() {
-                invocation.submit();
-            }
-        }
+        let invocation = fire.then(|| self.submit_binding(mapping)).flatten();
         self.run_keys.push(RunKey { code, pass: mapping.pass, on_release: invocation });
         !mapping.pass
+    }
+
+    /// 放行原键时保留匹配时的进程参数，并在按键抬起后按输入队列顺序提交。
+    fn submit_binding(&self, mapping: &crate::plugins::remap::Mapping) -> Option<Invocation> {
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+        let run = match &mapping.target {
+            Target::Command(id) if crate::commands::is_user_id(id) => self.cfg.user_command(id)?.run.clone(),
+            Target::Command(id) => {
+                crate::commands::submit(id.clone(), self.shared.clone(), foreground);
+                return None;
+            }
+            Target::Plugin(command) => {
+                command.clone().submit(self.shared.clone(), foreground);
+                return None;
+            }
+            Target::Run(run) => run.clone(),
+            Target::Steps(_) => return None,
+        };
+        let invocation = Invocation { run, foreground };
+        if mapping.pass {
+            Some(invocation)
+        } else {
+            invocation.submit();
+            None
+        }
     }
 
     /// 问映射状态机: 这个按键对应哪条映射.
@@ -1380,10 +1391,13 @@ pub fn swallow_launcher_key_until_up(code: usize) {
 }
 
 /// 常驻模式: 装钩子和托盘, 跑消息循环, 直到托盘菜单里点了"退出"、收到 `--quit` 或窗口被关.
-pub fn run(shared: Arc<Shared>, tx: Sender<Cmd>, show_settings: bool) -> windows::core::Result<()> {
+pub fn run(shared: Arc<Shared>, tx: Sender<Cmd>, startup: Option<WindowCommand>) -> windows::core::Result<()> {
     let inst = install(shared, tx)?;
     let tray = tray::Tray::create();
-    if show_settings { settings::open_entry(); }
+    // 启动提示和随后收到的双击请求共用窗口命令，在托盘创建后执行。
+    if let Some(command) = startup {
+        unsafe { let _ = PostMessageW(Some(inst.ctrl), WM_RUN_COMMAND, WPARAM(command as usize), LPARAM(0)); }
+    }
     let mut msg = MSG::default();
     let result = unsafe {
         loop {
@@ -1414,6 +1428,11 @@ pub fn request_settings() -> windows::core::Result<bool> {
     message(WM_RUN_COMMAND, WPARAM(WindowCommand::OpenSettings as usize))
 }
 
+/// 双击 EXE 时由现有实例显示通知，不抢前台焦点。
+pub fn request_running_notice() -> windows::core::Result<bool> {
+    message(WM_RUN_COMMAND, WPARAM(WindowCommand::NotifyRunning as usize))
+}
+
 /// 安装后台线程通知主线程刷新，设置窗口即使已经关闭也能生效。
 pub(crate) fn request_reload_plugins() {
     let _ = message(WM_RELOAD_PLUGINS, WPARAM(0));
@@ -1424,7 +1443,7 @@ fn message(msg: u32, param: WPARAM) -> windows::core::Result<bool> {
         match FindWindowExW(Some(HWND_MESSAGE), None, w!("KeyHelm_ctrl"), PCWSTR::null()) {
             Ok(h) => {
                 if msg == WM_RUN_COMMAND && param.0 == WindowCommand::OpenSettings as usize {
-                    // 双击启动的进程把前台窗口资格交给旧实例，避免设置出现在文件管理器后面。
+                    // 显式打开设置的进程把前台窗口资格交给旧实例。
                     let mut pid = 0;
                     GetWindowThreadProcessId(h, Some(&mut pid));
                     if pid != 0 { let _ = AllowSetForegroundWindow(pid); }
@@ -1462,6 +1481,7 @@ pub fn apply_config(cfg: Arc<Config>) {
         if remap {
             launcher::apply_mappings(&cfg);
         }
+        launcher::apply_commands(&cfg);
         settings::apply_plugins(&cfg);
     }
 }
@@ -1567,6 +1587,37 @@ mod tests {
             assert_eq!(gesture.key(chord, key as u16, ctrl | alt, false, true), LaunchKey::Pass);
             assert_eq!(gesture.key(chord, key as u16, alt, true, false), LaunchKey::Pass);
             assert_eq!(gesture.key(chord, vk::LMENU as u16, 0, true, false), expected);
+        }
+    }
+
+    #[test]
+    fn applying_a_renamed_command_keeps_the_launcher_shortcut() {
+        let mut cfg = Config::from_text(concat!(
+            "[keys]\nlauncher = lalt+lctrl\n",
+            "[command.user.old]\naction = {run:powershell.exe}\n",
+            "[map]\n1 = ctrl+delete > {command:user.old}\n",
+        ));
+        let shared = Shared::new(std::time::Duration::from_millis(500));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = HookState::new(shared, tx);
+        state.apply(Arc::new(cfg.clone()));
+        let command = cfg.user_command("user.old").unwrap().clone();
+        cfg.save_user_command(Some("user.old"), "user.renamed", command, vec![]).unwrap();
+        state.apply(Arc::new(Config::from_text(&cfg.to_text())));
+
+        // 直接给钩子状态机输入键事件，在消息窗口取出打开指令，避免动用户的前台。
+        unsafe {
+            let ctrl = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_CHILD,
+                0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
+            state.ctrl = ctrl;
+            for (key, up) in [(vk::LCONTROL, false), (vk::LMENU, false), (vk::LCONTROL, true), (vk::LMENU, true)] {
+                state.on_key(key, up);
+            }
+            let mut msg = MSG::default();
+            let queued = PeekMessageW(&mut msg, Some(ctrl), WM_RUN_COMMAND, WM_RUN_COMMAND, PM_REMOVE).as_bool();
+            DestroyWindow(ctrl).unwrap();
+            assert!(queued);
+            assert_eq!(msg.wParam.0, WindowCommand::OpenLauncher as usize);
         }
     }
 
@@ -1784,7 +1835,7 @@ mod tests {
         let shared = Shared::new(std::time::Duration::from_millis(500));
         let (tx, _) = std::sync::mpsc::channel();
         let mut hook = HookState::new(shared, tx);
-        let cfg = Arc::new(Config::from_text("[map]\n1 = esc [pass] > {run:example.exe}\n"));
+        let cfg = Arc::new(Config::from_text("[plugins]\nremap=false\n[map]\n1 = esc [pass] > {run:example.exe}\n"));
         hook.apply(cfg);
         assert!(!hook.on_key(vk::ESC, false));
         assert!(!hook.on_key(vk::ESC, false));

@@ -48,7 +48,7 @@ use crate::util::Hw;
 const USAGE: &str = "\
 KeyHelm - keyboard-driven desktop controls for Windows
 
-  KeyHelm                open Settings and keep the app running in the tray
+  KeyHelm                start in the tray and show a running notification
                          press and release Alt+Ctrl = open the launcher
                          install optional features in Settings > Plugins (local ZIP or HTTPS URL)
   KeyHelm settings       open the settings window
@@ -169,17 +169,19 @@ fn settings_shot(budget: Duration, png: &std::path::Path) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LaunchAction {
+    NotifyRunning,
     ShowSettings,
     Background,
     Quit,
 }
 
 impl LaunchAction {
-    /// 空参数对应双击。显式静默启动和退出优先于默认窗口行为。
+    /// 文件管理器双击进入托盘，设置窗口只响应显式入口。
     fn from_args(args: &[String]) -> Self {
         if args.iter().any(|arg| arg == "--quit") { Self::Quit }
         else if args.iter().any(|arg| arg == "--background") { Self::Background }
-        else { Self::ShowSettings }
+        else if args.iter().any(|arg| matches!(arg.as_str(), "settings" | "--settings")) { Self::ShowSettings }
+        else { Self::NotifyRunning }
     }
 }
 
@@ -204,6 +206,7 @@ fn resident(budget: Duration, action: LaunchAction) {
     };
     if already_running {
         let request = match action {
+            LaunchAction::NotifyRunning => hook::request_running_notice,
             LaunchAction::ShowSettings => hook::request_settings,
             LaunchAction::Quit => hook::request_quit,
             LaunchAction::Background => return,
@@ -238,7 +241,12 @@ fn resident(budget: Duration, action: LaunchAction) {
     shared.set_config(cfg.clone());
     let tx = shared.resident_queue();
     shared.prepare_services(&cfg);
-    if let Err(error) = hook::run(shared.clone(), tx, action == LaunchAction::ShowSettings) {
+    let startup = match action {
+        LaunchAction::NotifyRunning => Some(commands::WindowCommand::NotifyRunning),
+        LaunchAction::ShowSettings => Some(commands::WindowCommand::OpenSettings),
+        LaunchAction::Background | LaunchAction::Quit => None,
+    };
+    if let Err(error) = hook::run(shared.clone(), tx, startup) {
         report_start_error(action, "KeyHelm 无法启动键盘服务。", "KeyHelm could not start its keyboard service.", Some(&error.to_string()));
     }
     shared.finish_resident();
@@ -249,7 +257,7 @@ fn report_start_error(action: LaunchAction, zh: &'static str, en: &'static str, 
     let english = config::Config::read_existing().is_some_and(|cfg| cfg.is_en());
     let message = keys::tr(english, zh, en);
     let message = details.map_or_else(|| message.to_owned(), |details| format!("{message}\n\n{details}"));
-    if action == LaunchAction::ShowSettings { settings::show_start_error(&message); }
+    if matches!(action, LaunchAction::NotifyRunning | LaunchAction::ShowSettings) { settings::show_start_error(&message); }
     else { diag::say(message); }
 }
 
@@ -258,11 +266,13 @@ mod launch_tests {
     use super::LaunchAction;
 
     #[test]
-    fn double_click_opens_settings_and_silent_launch_requires_a_flag() {
+    fn double_click_shows_a_tray_notice_and_settings_are_explicit() {
         let action = |args: &[&str]| LaunchAction::from_args(&args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>());
-        assert_eq!(action(&[]), LaunchAction::ShowSettings);
+        assert_eq!(action(&[]), LaunchAction::NotifyRunning);
+        assert_eq!(action(&["--budget", "600"]), LaunchAction::NotifyRunning);
         assert_eq!(action(&["settings"]), LaunchAction::ShowSettings);
-        assert_eq!(action(&["--background"]), LaunchAction::Background);
-        assert_eq!(action(&["--quit"]), LaunchAction::Quit);
+        assert_eq!(action(&["--settings"]), LaunchAction::ShowSettings);
+        assert_eq!(action(&["settings", "--background"]), LaunchAction::Background);
+        assert_eq!(action(&["settings", "--background", "--quit"]), LaunchAction::Quit);
     }
 }

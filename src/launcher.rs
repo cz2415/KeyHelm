@@ -34,12 +34,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::commands::{AppTarget, PluginCommand, ResultCommand};
+use crate::commands::{self, AppTarget, CommandRow, PluginCommand, ResultCommand};
 use crate::config::Config;
 use crate::keys::{self, tr, Step};
 use crate::plugins::remap::{Decision, Remap, Table, Target};
 use crate::plugins::PluginSettings;
-use crate::search::{SearchChange, SearchResult, SearchSession};
+use crate::search::{command_results, SearchChange, SearchResult, SearchSession};
 use crate::hook;
 use crate::util::{cursor_pos, monitor_work, vk, Pt};
 
@@ -103,6 +103,8 @@ struct Launcher {
     generation: usize,
     search_generation: usize,
     sessions: Vec<Box<dyn SearchSession>>,
+    commands: Vec<CommandRow>,
+    command_only: bool,
     icons: Option<IconLoader>,
     launching: bool,
     results: Vec<SearchResult>,
@@ -117,10 +119,14 @@ impl Launcher {
 
     /// 每次只请求一项，返回后从最新列表继续，快速输入时不会堆积过期任务。
     fn request_next_icon(&mut self) {
-        if self.results.is_empty() {
-            return;
-        }
         if self.icons.is_none() {
+            if !self
+                .results
+                .iter()
+                .any(|result| result.command.icon_target().is_some())
+            {
+                return;
+            }
             self.icons = IconLoader::start(self.hwnd, self.search_generation);
         }
         let Some(icons) = &mut self.icons else { return };
@@ -173,15 +179,25 @@ fn open_search(
         let title = plugins.command("screen_search", key).map(|command| {
             if en { command.label_en.as_str() } else { command.label_zh.as_str() }
         }).unwrap_or(tr(en, zh, english));
-        entries.push((format!("{zh} {english} {alias} {title}").to_lowercase(),
-            SearchResult { title: title.into(), command: ResultCommand::Mode(mode) }));
+        entries.push((
+            format!("{zh} {english} {alias} {title}").to_lowercase(),
+            SearchResult {
+                title: title.into(),
+                command: ResultCommand::Registered(Arc::from(format!("screen_search/{key}"))),
+            },
+        ));
     }
     for (id, command) in plugins.commands() {
         let target = PluginCommand { plugin: id.into(), key: command.key.clone() };
         if target.mode().is_some() { continue; }
         let title = if en { &command.label_en } else { &command.label_zh };
-        entries.push((format!("{id} {} {} {}", command.key, command.label_zh, command.label_en).to_lowercase(),
-            SearchResult { title: title.clone(), command: ResultCommand::Plugin(Arc::new(target)) }));
+        entries.push((
+            format!("{id} {} {} {}", command.key, command.label_zh, command.label_en).to_lowercase(),
+            SearchResult {
+                title: title.clone(),
+                command: ResultCommand::Registered(Arc::from(format!("{id}/{}", command.key))),
+            },
+        ));
     }
     if !entries.is_empty() { sessions.insert(0, Box::new(PluginCommands { entries })); }
     sessions
@@ -210,11 +226,33 @@ pub fn apply_plugins(plugins: &PluginSettings) {
         ui.sessions.clear();
         ui.icons = None;
         ui.sessions = open_search(ui.hwnd, ui.search_generation, plugins, ui.en);
+        !ui.command_only
     })
-    .is_some()
+    .unwrap_or(false)
     {
         // 操作 Win32 控件前结束对窗口状态的借用，允许同步消息重入。
         unsafe { refresh(None) };
+    }
+}
+
+/// 命令页保存后更新已打开的启动器，优先保留用户正在选的完整命令名。
+pub fn apply_commands(cfg: &Config) {
+    let Some(Some(list)) = with_window(|ui| {
+        let commands = commands::rows(cfg);
+        if commands == ui.commands {
+            return None;
+        }
+        ui.commands = commands;
+        ui.command_only.then_some(ui.list)
+    }) else {
+        return;
+    };
+    unsafe {
+        let selection = usize::try_from(control_message(list, LB_GETCURSEL, 0, 0)).ok();
+        let preserve = selection.and_then(|index| {
+            with_window(|ui| ui.results.get(index).map(|result| result.command.clone())).flatten()
+        });
+        refresh(preserve.as_ref());
     }
 }
 
@@ -344,7 +382,9 @@ impl EditorMappings {
                 }
                 match &self.table.maps[index].target {
                     Target::Steps(steps) => EditorKey::Apply(steps.clone()),
-                    Target::Run(_) | Target::Plugin(_) => EditorKey::Pass { replay: None },
+                    Target::Run(_) | Target::Plugin(_) | Target::Command(_) => {
+                        EditorKey::Pass { replay: None }
+                    }
                 }
             }
         }
@@ -737,6 +777,8 @@ unsafe fn create(cfg: &Config) -> Option<HWND> {
             generation,
             search_generation: generation,
             sessions,
+            commands: commands::rows(cfg),
+            command_only: false,
             icons: None,
             launching: false,
             results: Vec::new(),
@@ -875,10 +917,11 @@ unsafe fn draw_surface(hwnd: HWND, dc: HDC) {
 
 /// 结果仍由原生列表管理选中状态，绘制时换成浅色圆角背景。
 unsafe fn draw_result(item: &DRAWITEMSTRUCT) {
-    let Some((layout, colors, font, mut text, icon)) = with_window(|ui| {
+    let Some((layout, colors, font, mut text, has_icon_target, icon)) = with_window(|ui| {
         let label = ui.results.get(item.itemID as usize)?;
-        let icon = label.command.icon_target().and_then(|target| ui.icon_for(target));
-        Some((ui.layout, ui.colors, ui.font, win_text(&label.title), icon))
+        let target = label.command.icon_target();
+        let icon = target.and_then(|target| ui.icon_for(target));
+        Some((ui.layout, ui.colors, ui.font, win_text(&label.title), target.is_some(), icon))
     })
     .flatten() else {
         return;
@@ -913,30 +956,34 @@ unsafe fn draw_result(item: &DRAWITEMSTRUCT) {
             colors.accent,
         );
     }
-    // 图标到达前预留同样的宽度，文字不会随异步加载左右跳动。
-    let size = px(ICON_SIZE);
     let x = row.left + px(15);
-    let y = row.top + (row.bottom - row.top - size) / 2;
-    let drawn = icon.is_some_and(|icon| {
-        ImageList_DrawEx(
-            icon.list,
-            icon.index,
-            dc,
-            x,
-            y,
-            size,
-            size,
-            COLORREF(CLR_NONE as u32),
-            COLORREF(CLR_NONE as u32),
-            ILD_TRANSPARENT | ILD_SCALE,
-        )
-        .as_bool()
-    });
-    if !drawn {
-        // LoadIcon 返回系统共享图标，无需销毁。
-        if let Ok(default) = LoadIconW(None, IDI_APPLICATION) {
-            let _ = DrawIconEx(dc, x, y, default, size, size, 0, None, DI_NORMAL);
+    let mut text_left = x;
+    if has_icon_target {
+        // 仅应用结果为异步加载的图标预留宽度，命令文字直接从行边距开始。
+        let size = px(ICON_SIZE);
+        let y = row.top + (row.bottom - row.top - size) / 2;
+        let drawn = icon.is_some_and(|icon| {
+            ImageList_DrawEx(
+                icon.list,
+                icon.index,
+                dc,
+                x,
+                y,
+                size,
+                size,
+                COLORREF(CLR_NONE as u32),
+                COLORREF(CLR_NONE as u32),
+                ILD_TRANSPARENT | ILD_SCALE,
+            )
+            .as_bool()
+        });
+        if !drawn {
+            // LoadIcon 返回系统共享图标，无需销毁。
+            if let Ok(default) = LoadIconW(None, IDI_APPLICATION) {
+                let _ = DrawIconEx(dc, x, y, default, size, size, 0, None, DI_NORMAL);
+            }
         }
+        text_left += size + px(10);
     }
     if !font.is_invalid() {
         let _ = SelectObject(dc, font.into());
@@ -952,7 +999,7 @@ unsafe fn draw_result(item: &DRAWITEMSTRUCT) {
     let _ = SetBkMode(dc, TRANSPARENT);
     text.pop();
     let mut bounds = RECT {
-        left: x + size + px(10),
+        left: text_left,
         right: row.right - px(11),
         ..row
     };
@@ -1086,6 +1133,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     return None;
                 }
                 let change = ui.sessions.iter_mut().map(|session| session.poll()).max()?;
+                if ui.command_only {
+                    return None;
+                }
                 match change {
                     SearchChange::None => None,
                     SearchChange::Index => Some(selected.and_then(|row| {
@@ -1208,9 +1258,9 @@ unsafe fn set_edit_cue(edit: HWND, en: bool, visible: bool) {
     let cue = if !visible {
         w!("")
     } else if en {
-        w!("Search")
+        w!("Search · @ for commands")
     } else {
-        w!("搜索")
+        w!("搜索 · @ 查找命令")
     };
     control_message(edit, EM_SETCUEBANNER, 1, cue.0 as isize);
 }
@@ -1403,21 +1453,30 @@ unsafe fn refresh(preserve: Option<&ResultCommand>) {
     let len = GetWindowTextW(edit, &mut buffer).max(0) as usize;
     let query = String::from_utf16_lossy(&buffer[..len]);
     let query = query.trim();
+    let command_query = query.strip_prefix('@');
     let Some((items, count, loading, selected, has_provider)) = with_window(|ui| {
         let mut loading = false;
-        let mut results = Vec::new();
-        // 输入清空也通知插件，以便丢弃正在执行的查询结果。
-        let limit = if query.is_empty() {
-            0
+        let was_command_only = std::mem::replace(&mut ui.command_only, command_query.is_some());
+        let results = if let Some(query) = command_query {
+            if !was_command_only {
+                // 进入命令搜索时取消上一条应用查询，插件仍可完成后台索引。
+                for session in &mut ui.sessions {
+                    session.search("", 0);
+                }
+            }
+            command_results(&ui.commands, query, ui.layout.max_rows)
         } else {
-            ui.layout.max_rows
+            let mut results = Vec::new();
+            // 输入清空也通知插件，以便丢弃正在执行的查询结果。
+            let limit = if query.is_empty() { 0 } else { ui.layout.max_rows };
+            for session in &mut ui.sessions {
+                let slots = limit - results.len();
+                let response = session.search(query, slots);
+                results.extend(response.results.into_iter().take(slots));
+                loading |= response.loading;
+            }
+            results
         };
-        for session in &mut ui.sessions {
-            let slots = limit - results.len();
-            let response = session.search(query, slots);
-            results.extend(response.results.into_iter().take(slots));
-            loading |= response.loading;
-        }
         // 查询改变但结果相同时，保留原生列表和已绘制的结果。
         let items = (results != ui.results).then(|| {
             ui.results = results;
@@ -1470,6 +1529,8 @@ unsafe fn refresh(preserve: Option<&ResultCommand>) {
         Some(tr(en, "正在启动应用…", "Launching app…"))
     } else if count > 0 {
         None
+    } else if command_query.is_some() {
+        Some(tr(en, "没有匹配的命令", "No matching commands"))
     } else if !has_provider {
         Some(tr(en, "没有可用的搜索插件", "No search plugins available"))
     } else if loading {
@@ -1504,16 +1565,14 @@ unsafe fn launch() {
     .flatten() else {
         return;
     };
-    if let ResultCommand::Mode(mode) = command {
+    if let ResultCommand::Registered(id) = command {
         close();
         if IsWindow(Some(previous)).as_bool() { let _ = SetForegroundWindow(previous); }
-        hook::launch_mode(mode, previous);
-        return;
-    }
-    if let ResultCommand::Plugin(action) = command {
-        close();
-        if IsWindow(Some(previous)).as_bool() { let _ = SetForegroundWindow(previous); }
-        if let Some(shared) = hook::shared() { action.submit(shared, previous.0 as isize); }
+        if let Some(mode) = commands::mode_for_id(&id) {
+            hook::launch_mode(mode, previous);
+        } else if let Some(shared) = hook::shared() {
+            commands::submit(id, shared, previous.0 as isize);
+        }
         return;
     }
     let target = hwnd.0 as usize;
@@ -1985,11 +2044,101 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "checks command search through hidden Win32 controls without running commands"]
+    fn native_command_search_works_without_plugins_and_preserves_selection() {
+        unsafe {
+            let fixture = r#"
+[plugins]
+app_search = false
+screen_search = false
+
+[command.user.open-notes]
+kind = program
+name = 打开记事本
+action = {run:notepad.exe}
+aliases = "笔记"
+
+[command.user.open-work-notes]
+kind = program
+action = {run:notepad.exe}
+aliases = "工作笔记"
+"#;
+            let cfg = Config::from_text(fixture);
+            let hwnd = create(&cfg).expect("hidden launcher window");
+            let (edit, list) = with_window(|ui| {
+                assert!(ui.sessions.is_empty());
+                (ui.edit, ui.list)
+            })
+            .unwrap();
+            SetWindowTextW(edit, w!("@")).unwrap();
+            assert_eq!(control_message(list, LB_GETCOUNT, 0, 0), 2);
+            SetWindowTextW(edit, w!("@记事本")).unwrap();
+            assert_eq!(control_message(list, LB_GETCOUNT, 0, 0), 1);
+            SetWindowTextW(edit, w!("@笔记")).unwrap();
+            with_window(|ui| {
+                assert!(ui.icons.is_none());
+                assert_eq!(ui.results[0].title, "打开记事本 · user.open-notes · 用户");
+                assert_eq!(
+                    ui.results[0].command,
+                    ResultCommand::Registered(Arc::from("user.open-notes"))
+                );
+                ui.sessions.push(Box::new(FixtureSearch { updated: false }));
+            });
+
+            // 已到达的应用索引通知不应改变命令选择。
+            control_message(list, LB_SETCURSEL, 1, 0);
+            let generation = with_window(|ui| ui.search_generation).unwrap();
+            control_message(hwnd, SEARCH_READY, generation, 0);
+            assert_eq!(control_message(list, LB_GETCURSEL, 0, 0), 1);
+
+            // 保存别名后，保持输入不变并按当前目录重新匹配。
+            let renamed = Config::from_text(&fixture.replace("工作笔记", "工作日志"));
+            apply_commands(&renamed);
+            assert_eq!(control_message(list, LB_GETCOUNT, 0, 0), 1);
+            SetWindowTextW(edit, w!("vsc")).unwrap();
+            assert_eq!(control_message(list, LB_GETCOUNT, 0, 0), 3);
+            close();
+        }
+    }
+
+    #[test]
+    #[ignore = "paints launcher rows into an offscreen GDI bitmap"]
+    fn native_command_rows_skip_the_app_placeholder_icon() {
+        unsafe {
+            let cfg = Config::from_text("[plugins]\napp_search = false\nscreen_search = false");
+            create(&cfg).expect("hidden launcher window");
+            let layout = with_window(|ui| ui.layout).unwrap();
+            let (width, height) = (layout.px(200), layout.px(ROW_HEIGHT));
+            let mut canvas = crate::gfx::Canvas::new(width, height).unwrap();
+            let item = DRAWITEMSTRUCT {
+                hDC: canvas.hdc(),
+                rcItem: RECT { right: width, bottom: height, ..Default::default() },
+                ..Default::default()
+            };
+            // 用空格去掉文字像素，比较同一画布上是否绘制图标。
+            with_window(|ui| ui.results.push(SearchResult {
+                title: " ".into(),
+                command: ResultCommand::Registered(Arc::from("user.example")),
+            }));
+            draw_result(&item);
+            crate::gfx::flush();
+            assert!(canvas.px().windows(2).all(|pixels| pixels[0] == pixels[1]));
+
+            with_window(|ui| ui.results[0].command = ResultCommand::Open(AppTarget::File(PathBuf::from("test.exe"))));
+            draw_result(&item);
+            crate::gfx::flush();
+            assert!(canvas.px().windows(2).any(|pixels| pixels[0] != pixels[1]));
+            close();
+        }
+    }
+
+    #[test]
     #[ignore = "checks plugin reload through hidden Win32 controls"]
     fn native_search_reload_retains_input_and_ignores_stale_updates() {
         unsafe {
-            let off = Config::from_text("[plugins]\napp_search = false");
-            let on = Config::default();
+            // 此测试只验证应用搜索提供方的启停，避免屏幕命令加入会话数量。
+            let off = Config::from_text("[plugins]\napp_search = false\nscreen_search = false");
+            let on = Config::from_text("[plugins]\nscreen_search = false");
             let hwnd = create(&off).expect("hidden launcher window");
             let (edit, list) = with_window(|ui| {
                 assert!(ui.sessions.is_empty());
@@ -2056,7 +2205,7 @@ mod tests {
                 rect.bottom
             };
             let compact = height();
-            assert_eq!(cue(), "Search");
+            assert_eq!(cue(), "Search · @ for commands");
             control_message(edit, WM_IME_STARTCOMPOSITION, 0, 0);
             assert!(cue().is_empty());
             // 模拟输入法结束前原生编辑框发出的 EN_CHANGE。
@@ -2065,7 +2214,7 @@ mod tests {
             assert_eq!(control_message(list, LB_GETCOUNT, 0, 0), 0);
 
             control_message(edit, WM_IME_ENDCOMPOSITION, 0, 0);
-            assert_eq!(cue(), "Search");
+            assert_eq!(cue(), "Search · @ for commands");
             let mut message = MSG::default();
             assert!(PeekMessageW(
                 &mut message,

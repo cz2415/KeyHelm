@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use keyhelm_plugin_api::search::{Api, Entry, Wake, FILE, SHELL, SYMBOL};
 
-use crate::commands::{AppTarget, ResultCommand};
+use crate::commands::{self, AppTarget, CommandRow, ResultCommand};
 use crate::plugin_host::Module;
 
 /// 一条可由宿主绘制和执行的结果。
@@ -22,6 +22,30 @@ pub(crate) struct SearchResult {
 pub(crate) struct SearchResponse {
     pub results: Vec<SearchResult>,
     pub loading: bool,
+}
+
+/// 命令搜索只返回能执行的注册项。展示来源和完整名，便于区分同别名的命令。
+pub(crate) fn command_results(
+    rows: &[CommandRow],
+    query: &str,
+    limit: usize,
+) -> Vec<SearchResult> {
+    commands::search(rows, query)
+        .into_iter()
+        .filter(|row| row.available)
+        .take(limit)
+        .map(|row| {
+            let title = if row.label == row.id {
+                format!("{} · {}", row.id, row.source)
+            } else {
+                format!("{} · {} · {}", row.label, row.id, row.source)
+            };
+            SearchResult {
+                title,
+                command: ResultCommand::Registered(Arc::from(row.id.as_str())),
+            }
+        })
+        .collect()
 }
 
 /// 索引补全时尽量保留用户选中的结果。查询回复可选中优先级最高的结果。
@@ -177,7 +201,7 @@ fn valid_pidl(mut bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_pidl;
+    use super::*;
 
     #[test]
     fn requires_complete_shell_items_and_one_terminator() {
@@ -185,5 +209,33 @@ mod tests {
         assert!(!valid_pidl(&[3, 0, 7, 4, 0, 8]));
         assert!(!valid_pidl(&[1, 0, 0, 0]));
         assert!(!valid_pidl(&[0, 0, 1]));
+    }
+
+    #[test]
+    fn command_results_use_full_ids_and_exclude_unavailable_commands() {
+        let row = |id: &str, alias: &str, available: bool| CommandRow {
+            id: id.into(),
+            label: id.into(),
+            source: "Test commands".into(),
+            aliases: vec![alias.into()],
+            available,
+            user: None,
+        };
+        let rows = [
+            row("addon/disabled", "截图", false),
+            row("addon/crop", "区域截图", true),
+            row("user.capture", "截图", true),
+        ];
+        let results = command_results(&rows, "截图", 2);
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].command,
+            ResultCommand::Registered(Arc::from("user.capture"))
+        );
+        assert_eq!(results[0].title, "user.capture · Test commands");
+        assert_eq!(
+            results[1].command,
+            ResultCommand::Registered(Arc::from("addon/crop"))
+        );
     }
 }

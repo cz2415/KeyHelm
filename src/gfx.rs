@@ -229,13 +229,14 @@ impl Canvas {
     }
 
     /// 把屏幕上的一块拷进来, alpha 统一置成不透明. 不发任何输入, 也不抢焦点.
+    #[allow(dead_code, reason = "截屏供屏幕搜索插件、宿主诊断及覆盖层测试使用")]
     pub fn capture(area: Rect) -> Option<Canvas> {
         let mut cv = Canvas::new(area.w(), area.h())?;
         unsafe {
             let screen = GetDC(None);
             let _ = BitBlt(cv.hdc(), 0, 0, area.w(), area.h(), Some(screen), area.l, area.t, SRCCOPY | CAPTUREBLT);
             ReleaseDC(None, screen);
-            let _ = GdiFlush();
+            flush();
         }
         for p in cv.px().iter_mut() {
             *p |= 0xFF00_0000;
@@ -308,7 +309,7 @@ impl Text {
                 std::ptr::write_bytes(row.add(y as usize * sw), 0, tw);
             }
             let _ = TextOutW(hdc, 0, 0, &u);
-            let _ = GdiFlush();
+            flush();
             let lines = std::slice::from_raw_parts(row, sw * th as usize);
             let (mut top, mut bottom) = (-1i32, -1i32);
             for y in 0..th {
@@ -389,7 +390,7 @@ impl Text {
                 std::ptr::write_bytes(row.add(y as usize * sw as usize), 0, tw.max(0) as usize);
             }
             let _ = TextOutW(self.dib.hdc, 0, 0, &u);
-            let _ = GdiFlush();
+            flush();
             let (r, g, b, a) = (color[0] as u32, color[1] as u32, color[2] as u32, color[3] as u32);
             for y in 0..th.max(0) {
                 let py = at.y + y;
