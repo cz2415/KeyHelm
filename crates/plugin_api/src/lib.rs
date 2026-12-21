@@ -26,7 +26,9 @@ pub const fn identity(id: &str) -> Identity {
 
 pub mod grid;
 pub mod command;
+pub mod main_push;
 pub mod mouse;
+pub mod panel;
 pub mod search;
 pub mod scan;
 pub mod remap;

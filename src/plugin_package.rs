@@ -15,7 +15,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
 
 use crate::plugin_definition::{self, valid_id, Definition, MAX_MANIFEST};
-pub(crate) use crate::plugin_definition::{valid_version, IDS};
+pub(crate) use crate::plugin_definition::valid_version;
 
 #[path = "plugin_package/signature.rs"]
 mod signature;
@@ -439,12 +439,15 @@ fn is_plugin_dll(bytes: &[u8], definition: &Definition) -> bool {
             "screen_search" => Some(b"keyhelm_scan_v1"),
             "mouse" => Some(b"keyhelm_mouse_v1"),
             "remap" => Some(b"keyhelm_remap_v1"),
-            _ if !definition.commands.is_empty() => Some(b"keyhelm_command_v1"),
             _ => None,
         };
         image.has_export(address, length, b"keyhelm_plugin_v1")?;
         if let Some(entry) = entry {
             image.has_export(address, length, entry)?;
+        }
+        // 命令能力和加载阶段使用同一份规则，PE 查询需要去掉末尾的零。
+        for name in definition.command_exports() {
+            image.has_export(address, length, name.strip_suffix(&[0])?)?;
         }
         if id == "screen_search" {
             let exports_grid = image
@@ -921,6 +924,23 @@ mod tests {
         assert!(read_definition(&path).is_none());
         uninstall_at(&plugin, &installed.id).unwrap();
         assert!(!plugin.exists());
+    }
+
+    #[test]
+    fn main_push_and_panel_install_require_only_the_declared_command_exports() {
+        let stage = Stage::create(&std::env::temp_dir()).unwrap();
+        let manifest = b"id=demo.dynamic\nversion=1.0.0\nabi=1\narch=x86_64\n\
+            [command.find]\nlabel_zh=Find\nlabel_en=Find\nmain_push=true\npanel=true\n";
+        let package = |exports: &[&[u8]]| {
+            let dll = dll_fixture(exports);
+            zip_fixture(&[("manifest.ini", manifest), ("plugin.dll", &dll)])
+        };
+        let push = b"keyhelm_main_push_v1".as_slice();
+        let panel = b"keyhelm_panel_v1".as_slice();
+        assert!(install_at(&stage.0, &package(&[push])).is_err());
+        assert!(install_at(&stage.0, &package(&[panel])).is_err());
+        let installed = install_at(&stage.0, &package(&[push, panel])).unwrap();
+        assert_eq!(installed.id, "demo.dynamic");
     }
 
     #[test]

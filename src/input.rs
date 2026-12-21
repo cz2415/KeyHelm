@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use crate::app::Shared;
 use crate::keys::{self, Mouse, Step};
 use crate::logic::Act;
@@ -155,8 +154,6 @@ pub enum Action {
     ReleaseLeftButton,
     /// 快捷键映射的动作.
     Seq(Vec<Step>),
-    /// 启动器里的按键映射，只在原弹窗仍是前台窗口时发出。
-    LauncherKeys { window: isize, steps: Vec<Step> },
 }
 
 pub enum Cmd {
@@ -431,11 +428,6 @@ fn run(a: Action, state: &Keyboard) {
         Action::Act(action) => actuate(action),
         Action::ReleaseLeftButton => left_button(false),
         Action::Seq(steps) => sequence(&steps, state),
-        Action::LauncherKeys { window, steps } => {
-            if unsafe { GetForegroundWindow() }.0 as isize == window {
-                sequence(&steps, state);
-            }
-        }
     }
 }
 

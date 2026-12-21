@@ -7,13 +7,13 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
-    NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    Shell_NotifyIconW, NOTIFYICONDATAW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR,
+    NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::gfx::{round_fill, round_frame, Canvas, Text, FONT_LABEL};
 use crate::util::{Pt, Rect};
-use crate::{hook, settings};
+use crate::hook;
 
 /// 托盘图标给窗口发的消息 (lParam 是鼠标消息).
 const CALLBACK: u32 = WM_APP + 10;
@@ -131,8 +131,8 @@ fn add(hwnd: HWND) {
     }
 }
 
-/// 在已有托盘图标上显示运行提示，保留系统通知设置和前台窗口。
-pub(crate) fn notify_running(en: bool) {
+/// 在已有托盘图标上显示一条提示，不发声，不抢前台。
+pub(crate) fn notify(body: &str, error: bool) {
     let hwnd = KEEP.get().hwnd;
     if hwnd.is_invalid() { return; }
     let mut nid = NOTIFYICONDATAW {
@@ -140,10 +140,9 @@ pub(crate) fn notify_running(en: bool) {
         hWnd: hwnd,
         uID: ICON_ID,
         uFlags: NIF_INFO,
-        dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+        dwInfoFlags: NIIF_NOSOUND | if error { NIIF_ERROR } else { NIIF_INFO },
         ..Default::default()
     };
-    let body = crate::keys::tr(en, "KeyHelm 已在运行。点击托盘图标打开设置。", "KeyHelm is running. Click the tray icon to open Settings.");
     for (dest, text) in [(nid.szInfoTitle.as_mut_slice(), TIP), (nid.szInfo.as_mut_slice(), body)] {
         let limit = dest.len() - 1;
         for (ch, value) in dest.iter_mut().take(limit).zip(text.encode_utf16()) { *ch = value; }
@@ -151,10 +150,18 @@ pub(crate) fn notify_running(en: bool) {
     unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &nid); }
 }
 
+/// 启动提示：双击 EXE 时由现有实例显示，保留系统通知设置和前台窗口。
+pub(crate) fn notify_running(en: bool) {
+    notify(
+        crate::keys::tr(en, "KeyHelm 已在运行。点击托盘图标打开设置。", "KeyHelm is running. Click the tray icon to open Settings."),
+        false,
+    );
+}
+
 /// 左键: 开设置. 右键: 出菜单.
 fn click(hwnd: HWND, left: bool) {
     if left {
-        settings::open(false);
+        crate::desktop_ui::show_settings(false);
         return;
     }
     MENU.with(|m| m.set(true));
@@ -189,7 +196,7 @@ fn click(hwnd: HWND, left: bool) {
     };
     MENU.with(|m| m.set(false));
     match picked {
-        1 => settings::open(false),
+        1 => crate::desktop_ui::show_settings(false),
         2 => hook::reload_config(),
         3 => unsafe { PostQuitMessage(0) },
         _ => {}

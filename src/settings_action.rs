@@ -9,8 +9,6 @@ pub enum Kind {
     Command,
 }
 
-pub const KINDS: [Kind; 2] = [Kind::Keys, Kind::Command];
-
 /// 表单只展示标识。旧插件与内置模式的标识也统一成命令格式。
 pub fn decode(action: &str, en: bool) -> (Kind, String) {
     if let Some(id) = commands::parse_binding(action) {

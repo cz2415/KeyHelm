@@ -12,6 +12,10 @@ KeyHelm lets you launch apps and control Windows from the keyboard. Press `Ctrl`
 
 KeyHelm runs in the system tray when you close Settings. Click the tray icon to reopen Settings, or right-click it and choose **Exit** to stop KeyHelm. Use `KeyHelm.exe --background` for silent startup or `KeyHelm.exe settings` to open Settings directly.
 
+The launcher hotkey also works while Settings is open; the launcher appears on top, and opening Settings puts the launcher away. The launcher and Settings appear fully drawn, without a fade-in or a blank flash. If the interface fails to start, KeyHelm reports it as a tray notification. Drag the left or right edge of the launcher to change its width; the height always follows the content. The width is kept until KeyHelm exits.
+
+Choose the app theme in **Settings → Appearance**. To adjust screen label colors, fonts, or spacing, open **Settings → Plugins → Installed → Screen Labels** and choose **Save label appearance** after previewing your changes.
+
 ## Commands
 
 Open **Settings → Commands** to create a user command or add search aliases to a plugin command. Enter the program or path and its arguments separately. For a PowerShell script, enter `powershell.exe` and arguments such as `-NoProfile -File "D:\Scripts\task.ps1"`. Separate aliases with commas and choose **Save settings**.
@@ -19,6 +23,10 @@ Open **Settings → Commands** to create a user command or add search aliases to
 User command IDs such as `user.open-notes` are editable. Renaming a command updates its existing shortcuts. The optional **Display name** appears in search results and can use any language. Plugin command IDs, such as `screen_search/grid`, come from the plugin. Edit their aliases in KeyHelm.
 
 Type `@` in the launcher to list commands, then type their full name, display name, or an alias. An exact alias appears ahead of partial matches. Use `↑` and `↓` to select a result and `Enter` to run it. Command search works without the Application search plugin.
+
+Leader shortcuts from **Advanced remapping** work in the search box as well: hold `Space` and press a mapped key (for example `J` / `K` to move through results, `O` to open). They also work while an input method is composing; a plain tap of `Space` still goes to the input method to pick a candidate. While composing, the native arrow keys and `Enter` stay with the input method.
+
+Plugins can supply dynamic results through `onMainPush`. For example, after installing the starter plugin, enter `@demo.snippets/search meeting` to see results as you type. Panels open inside the launcher. Use **Detach window** to move a panel into its own window, **Return to launcher** to move it back, or `Esc` to leave it.
 
 Choose **Run command** in **Settings → Shortcuts** to bind a command to a shortcut, including Leader and double-tap shortcuts when Advanced remapping is enabled. Search by alias when selecting a command. KeyHelm saves its full name, so alias changes leave shortcuts valid. Existing shortcuts that start programs or run scripts are migrated to user commands.
 
@@ -51,6 +59,6 @@ cargo test --offline --workspace
 pwsh -NoProfile -File .\scripts\build-release.ps1
 ```
 
-The release build writes `KeyHelm.exe` to `target\release\` and the official plugin ZIPs to `target\release\plugins\`. See the [release guide](scripts/README.md) for packaging and signing, or the [plugin developer guide](docs/plugin-development.md) for the manifest and native plugin API.
+The release build writes `KeyHelm.exe` to `target\release\` and the official plugin ZIPs to `target\release\plugins\`. See the [release guide](scripts/README.md) for packaging and signing, or start with the [Rust plugin template](examples/plugin-starter/) and [plugin developer guide](docs/plugin-development.md).
 
 Report bugs and request features in [GitHub Issues](https://github.com/cz2415/KeyHelm/issues).

@@ -21,6 +21,8 @@ pub(crate) struct SearchResult {
 /// 插件返回已排序的结果，同时标记是否仍有后台查询。
 pub(crate) struct SearchResponse {
     pub results: Vec<SearchResult>,
+    /// 插件经 ABI 报告“还有后台查询”。宿主不再显示搜索中，只靠回调唤醒刷新，所以宿主侧不读。
+    #[allow(dead_code)]
     pub loading: bool,
 }
 

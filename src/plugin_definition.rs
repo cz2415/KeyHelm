@@ -14,6 +14,23 @@ pub(crate) struct Definition {
     pub commands: Vec<Command>,
 }
 
+impl Definition {
+    /// 安装器和加载器共同检查清单声明的命令入口。每个符号以零结尾。
+    pub(crate) fn command_exports(&self) -> impl Iterator<Item = &'static [u8]> {
+        use keyhelm_plugin_api::{command, main_push, panel};
+
+        let needs_command = !IDS.contains(&self.id.as_str())
+            && self.commands.iter().any(|entry| !entry.main_push && !entry.panel);
+        let needs_main_push = self.commands.iter().any(|entry| entry.main_push);
+        let needs_panel = self.commands.iter().any(|entry| entry.panel);
+        [
+            needs_command.then_some(command::SYMBOL),
+            needs_main_push.then_some(main_push::SYMBOL),
+            needs_panel.then_some(panel::SYMBOL),
+        ].into_iter().flatten()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Setting {
     pub key: String,
@@ -54,6 +71,8 @@ pub(crate) struct Command {
     pub label_zh: String,
     pub label_en: String,
     pub shortcut: Option<String>,
+    pub main_push: bool,
+    pub panel: bool,
 }
 
 /// 插件目录必须是普通 Windows 路径组件，第三方 ID 以点区分命名空间。
@@ -153,13 +172,22 @@ impl<'a> Fields<'a> {
             .map(str::to_owned)
             .ok_or("Plugin setting or command needs both display labels.")
     }
+
+    /// 读取可选能力。旧版清单省略该字段时继续作为普通命令使用。
+    fn capability(&self, key: &str) -> Result<bool, &'static str> {
+        match self.get(key) {
+            Some("true") => Ok(true),
+            None | Some("false") => Ok(false),
+            Some(_) => Err("Plugin command capability must be true or false."),
+        }
+    }
 }
 
 const ROOT_FIELDS: &[&str] = &["id", "version", "abi", "arch", "name_zh", "name_en"];
 const SETTING_FIELDS: &[&str] = &[
     "type", "label_zh", "label_en", "default", "min", "max", "options",
 ];
-const COMMAND_FIELDS: &[&str] = &["label_zh", "label_en", "shortcut"];
+const COMMAND_FIELDS: &[&str] = &["label_zh", "label_en", "shortcut", "main_push", "panel"];
 
 enum Section<'a> {
     Setting(&'a str, Fields<'a>),
@@ -207,6 +235,8 @@ impl<'a> Section<'a> {
                     label_zh: fields.required_label("label_zh")?,
                     label_en: fields.required_label("label_en")?,
                     shortcut: fields.label("shortcut")?.map(str::to_owned),
+                    main_push: fields.capability("main_push")?,
+                    panel: fields.capability("panel")?,
                 });
             }
         }
@@ -398,6 +428,25 @@ mod tests {
         );
         assert_eq!(definition.commands[1].key, "close");
         assert_eq!(definition.commands[1].shortcut, None);
+        assert!(!definition.commands[0].main_push);
+        assert!(!definition.commands[0].panel);
+    }
+
+    #[test]
+    fn command_capabilities_are_opt_in_and_require_boolean_values() {
+        let extended = EXTENDED.replace("label_en=Show\n", "label_en=Show\nmain_push=true\npanel=false\n")
+            .replace("label_en=Close\n", "label_en=Close\npanel=true\n");
+        let definition = parse(extended.as_bytes()).unwrap();
+        assert!(definition.commands[0].main_push);
+        assert!(!definition.commands[0].panel);
+        assert!(definition.commands[1].panel);
+        assert!(!definition.commands[1].main_push);
+        assert_eq!(
+            definition.command_exports().collect::<Vec<_>>(),
+            [keyhelm_plugin_api::main_push::SYMBOL, keyhelm_plugin_api::panel::SYMBOL]
+        );
+        assert!(parse(extended.replace("main_push=true", "main_push=1").as_bytes()).is_err());
+        assert!(parse(extended.replace("panel=false", "panel=").as_bytes()).is_err());
     }
 
     #[test]

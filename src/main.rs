@@ -6,6 +6,7 @@ mod app;
 mod activation_keys;
 mod commands;
 mod config;
+mod desktop_ui;
 mod diag;
 mod gfx;
 mod hook;
@@ -13,11 +14,13 @@ mod input;
 mod keys;
 mod launcher;
 mod logic;
+mod main_push;
 mod overlay;
 mod plugin_catalog;
 mod plugin_definition;
 mod plugin_host;
 mod plugin_package;
+mod plugin_panel;
 #[path = "plugin_registry.rs"]
 mod plugins;
 #[cfg(feature = "diagnostics")]
@@ -28,14 +31,11 @@ mod run;
 mod search;
 #[cfg(feature = "diagnostics")]
 mod selftest;
-mod settings;
 mod settings_action;
-mod settings_paint;
+mod settings_egui;
 mod tray;
 mod util;
 
-#[cfg(feature = "diagnostics")]
-use std::sync::{atomic::Ordering::Relaxed, mpsc};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
@@ -69,10 +69,13 @@ const DIAGNOSTICS_USAGE: &str = r"
   KeyHelm selftest       run the self test (opens a test window and injects input for about a minute)
   KeyHelm preview        draw both detections of the foreground window into two PNGs (no input sent)
   KeyHelm settings-shot  draw the settings window into a PNG, off screen (no input sent)
+  KeyHelm launcher-shot  draw the launcher into a PNG, off screen (no input sent)
 
   --hwnd HEX       probe this window instead of the foreground one
   --verbose        probe: also list every candidate's rectangle (never their text)
-  --out FILE       where selftest / preview / settings-shot write their PNGs";
+  --out FILE       where selftest / preview / settings-shot / launcher-shot write their PNGs
+  --width N        launcher-shot: window width in logical pixels (height always hugs the content)
+  --rows N         launcher-shot: draw N placeholder results";
 
 /// 处理命令行参数，默认启动常驻实例。
 fn main() {
@@ -113,10 +116,23 @@ fn main() {
         #[cfg(feature = "diagnostics")]
         Some("settings-shot") => {
             let png = default_png("KeyHelm_settings.png");
-            settings_shot(budget, std::path::Path::new(&png));
+            match desktop_ui::settings_screenshot(std::path::Path::new(&png)) {
+                Ok(path) => diag::say(path),
+                Err(error) => diag::say(format!("settings-shot failed: {error}")),
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        Some("launcher-shot") => {
+            let png = default_png("KeyHelm_launcher.png");
+            let width = value("--width").and_then(|v| v.parse().ok());
+            let rows = value("--rows").and_then(|v| v.parse().ok()).unwrap_or(0);
+            match desktop_ui::launcher_screenshot(std::path::Path::new(&png), width, rows) {
+                Ok(path) => diag::say(path),
+                Err(error) => diag::say(format!("launcher-shot failed: {error}")),
+            }
         }
         #[cfg(not(feature = "diagnostics"))]
-        Some("probe" | "selftest" | "preview" | "settings-shot") => {
+        Some("probe" | "selftest" | "preview" | "settings-shot" | "launcher-shot") => {
             // 明确拒绝诊断命令，避免落入常驻入口。
             let en = config::Config::read_existing().is_some_and(|cfg| cfg.is_en());
             diag::say(keys::tr(
@@ -133,38 +149,6 @@ fn main() {
         }
         _ => resident(budget, LaunchAction::from_args(&args)),
     }
-}
-
-/// 把设置窗口开到屏幕外截一张图: 起一套真的钩子线程和界面线程 (设置窗口要在它们上面才开得起来).
-#[cfg(feature = "diagnostics")]
-fn settings_shot(budget: Duration, png: &std::path::Path) {
-    let shared = Shared::new(budget);
-    // 预览当前用户的设置。
-    shared.set_config(std::sync::Arc::new(config::Config::load()));
-    let (tx, rx) = mpsc::channel();
-    let ui = shared.clone();
-    std::thread::Builder::new()
-        .stack_size(512 * 1024)
-        .spawn(move || app::ui_loop(ui))
-        .expect("spawn ui thread");
-    let input_thread = input::spawn_loop(rx, shared.clone());
-    let start = Instant::now();
-    while shared.ui_hwnd.load(Relaxed) == 0 && start.elapsed() < Duration::from_secs(3) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    match hook::install(shared.clone(), tx.clone()) {
-        Ok(inst) => {
-            match settings::screenshot(png) {
-                Ok(m) => diag::say(m),
-                Err(e) => diag::say(format!("settings-shot failed: {e}")),
-            }
-            hook::uninstall(inst);
-        }
-        Err(error) => diag::say(format!("settings-shot failed: {error}")),
-    }
-    drop(tx);
-    let _ = input_thread.join();
-    app::quit_ui(&shared);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,8 +241,17 @@ fn report_start_error(action: LaunchAction, zh: &'static str, en: &'static str, 
     let english = config::Config::read_existing().is_some_and(|cfg| cfg.is_en());
     let message = keys::tr(english, zh, en);
     let message = details.map_or_else(|| message.to_owned(), |details| format!("{message}\n\n{details}"));
-    if matches!(action, LaunchAction::NotifyRunning | LaunchAction::ShowSettings) { settings::show_start_error(&message); }
+    if matches!(action, LaunchAction::NotifyRunning | LaunchAction::ShowSettings) { startup_message(&message); }
     else { diag::say(message); }
+}
+
+/// 桌面界面未就绪时由系统报告关键启动错误。
+fn startup_message(message: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("KeyHelm"), MB_ICONERROR | MB_OK); }
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::{config::Config, keys::{self, Builtin, Run}, launcher, settings, tray};
+use crate::{config::Config, desktop_ui, keys::{self, Builtin, Run}, tray};
 
 /// 用户命令通过指定的程序运行，程序路径和参数分别传递。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +216,7 @@ pub(crate) enum WindowCommand {
     OpenSettings = 0,
     OpenLauncher = 1,
     NotifyRunning = 2,
+    DispatchDesktop = 3,
 }
 
 impl WindowCommand {
@@ -225,6 +226,7 @@ impl WindowCommand {
             0 => Some(Self::OpenSettings),
             1 => Some(Self::OpenLauncher),
             2 => Some(Self::NotifyRunning),
+            3 => Some(Self::DispatchDesktop),
             _ => None,
         }
     }
@@ -232,9 +234,10 @@ impl WindowCommand {
     /// 在主线程执行窗口操作。
     pub fn execute(self, cfg: &Config) {
         match self {
-            Self::OpenSettings => settings::open_entry(),
-            Self::OpenLauncher => launcher::open(cfg),
+            Self::OpenSettings => desktop_ui::show_settings(true),
+            Self::OpenLauncher => desktop_ui::show_launcher(),
             Self::NotifyRunning => tray::notify_running(cfg.is_en()),
+            Self::DispatchDesktop => crate::hook::dispatch_desktop_actions(),
         }
     }
 }
@@ -297,6 +300,13 @@ impl PluginCommand {
 
     /// 输入回调只提交一条请求。原生插件在系统线程池运行。
     pub fn submit(self: Arc<Self>, shared: Arc<crate::app::Shared>, foreground: isize) {
+        // 面板和动态搜索命令由宿主打开；普通插件命令继续走旧 ABI。
+        if shared.cfg.lock().unwrap().plugins.command(&self.plugin, &self.key)
+            .is_some_and(|command| command.main_push || command.panel) {
+            let id = format!("{}/{}", self.plugin, self.key);
+            crate::hook::send_desktop_action(&shared, crate::hook::DesktopAction::Plugin(id, foreground));
+            return;
+        }
         let context = Box::into_raw(Box::new(NativeInvocation { command: self, shared, foreground }));
         unsafe {
             if TrySubmitThreadpoolCallback(Some(invoke_plugin), Some(context.cast()), None).is_err() {

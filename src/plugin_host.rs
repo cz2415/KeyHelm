@@ -42,7 +42,8 @@ fn installed_slot(id: &str) -> Option<String> {
     Some(slot.to_string())
 }
 
-/// 给设置界面返回清单上的公开版本号。
+/// 测试安装目录指针指向清单上的公开版本号。
+#[cfg(test)]
 pub(crate) fn installed(id: &str) -> Option<String> {
     let slot = installed_slot(id)?;
     Some(crate::plugin_package::slot_version(id, &slot)?.to_string())
@@ -84,12 +85,14 @@ pub(crate) fn refresh(id: &str, slot: &str) -> bool {
         let Ok(handle) = LoadLibraryExW(PCWSTR(file.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return false };
         let module = Module(handle.0 as isize);
         let handshake: Option<unsafe extern "C" fn() -> Identity> = module.symbol(b"keyhelm_plugin_v1\0");
-        let command = module.symbol::<keyhelm_plugin_api::command::Execute>(keyhelm_plugin_api::command::SYMBOL);
         let has_grid = module.symbol::<keyhelm_plugin_api::grid::Entry>(keyhelm_plugin_api::grid::SYMBOL).is_some();
+        // 扩展能力必须有相应入口，普通第三方命令仍使用原有的执行入口。
+        let missing_entry = definition(id, slot).is_some_and(|definition| {
+            definition.command_exports().any(|name| GetProcAddress(handle, PCSTR(name.as_ptr())).is_none())
+        });
         if !handshake.is_some_and(|entry| entry() == identity(id))
             || (id == "screen_search" && slot.ends_with("-grid") && !has_grid)
-            || (!crate::plugin_package::IDS.contains(&id) && command.is_none()
-                && definition(id, slot).is_some_and(|definition| !definition.commands.is_empty())) {
+            || missing_entry {
             let _ = FreeLibrary(handle);
             return false;
         }

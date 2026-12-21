@@ -12,9 +12,6 @@ pub(crate) mod remap;
 #[path = "plugins/screen_search/host.rs"]
 pub(crate) mod screen_search;
 
-#[cfg(test)]
-pub(crate) use app_search::test_shell_app_name;
-
 use crate::keys::Builtin;
 use crate::plugin_definition::{Command, Definition};
 use crate::search::{self, SearchSession, SearchWake};
