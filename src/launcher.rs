@@ -34,10 +34,22 @@ struct PushSearch {
     target: Target,
     text: String,
     due: Instant,
+    /// 当前搜索词的结果；查询未完成时是同一命令上一轮的列表，只用来占位。
     items: Vec<Item>,
     query: Option<Job<Vec<Item>>>,
     selection: Option<(String, Job<Selection>)>,
     pending: bool,
+}
+
+/// 结果区相对当前输入的状态。插件可以只同步回复一部分，其余在后台查。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListState {
+    /// 列表对应当前输入，可以直接执行；插件若还在补充，到了再更新。
+    Current,
+    /// 插件还在查，手头没有可显示的行。
+    Waiting,
+    /// 屏幕上是上一轮输入的列表，只用来占位。
+    Previous,
 }
 
 /// 每次唤出新建搜索会话。离开启动器时释放后台查询及用户输入。
@@ -49,6 +61,7 @@ pub(crate) struct Launcher {
     input: String,
     selected: usize,
     results: Vec<SearchResult>,
+    list: ListState,
     icons: Option<IconLoader>,
     focus: bool,
     explicit_push: Option<Target>,
@@ -85,6 +98,7 @@ impl Launcher {
             input: String::new(),
             selected: 0,
             results: Vec::new(),
+            list: ListState::Current,
             icons: None,
             focus: true,
             explicit_push: None,
@@ -152,6 +166,12 @@ impl Launcher {
         self.input.clone()
     }
 
+    /// 单元测试用：换入一个可控的搜索会话。
+    #[cfg(test)]
+    pub(crate) fn test_session(&mut self, session: Box<dyn SearchSession>) {
+        self.sessions = vec![session];
+    }
+
     /// 模拟同一条注册命令，无论来自列表、快捷键还是别名。
     pub(crate) fn command(&mut self, cfg: &Config, id: Arc<str>, ctx: &Context) -> Action {
         if let Some((plugin, key)) = id.split_once('/') {
@@ -199,11 +219,18 @@ impl Launcher {
             for session in &mut self.sessions {
                 session.search("", 0);
             }
+            // 同一条命令改了搜索词：上一轮结果先留着占位，新结果到了再换。
+            let items = self
+                .push
+                .take()
+                .filter(|old| old.target.plugin == target.plugin && old.target.command == target.command)
+                .map(|old| old.items)
+                .unwrap_or_default();
             self.push = Some(PushSearch {
                 target,
                 text: text.into(),
                 due: Instant::now() + DEBOUNCE,
-                items: Vec::new(),
+                items,
                 query: None,
                 selection: None,
                 pending: true,
@@ -222,7 +249,8 @@ impl Launcher {
             })
             .flatten();
         let query = self.input.trim();
-        self.results = if let Some(command) = query.strip_prefix('@') {
+        let mut loading = false;
+        let fresh = if let Some(command) = query.strip_prefix('@') {
             for session in &mut self.sessions {
                 session.search("", 0);
             }
@@ -237,7 +265,9 @@ impl Launcher {
             // 应用结果优先，命令始终可通过 @ 检索。
             let mut apps = Vec::new();
             for session in &mut self.sessions {
-                let SearchResponse { results, .. } = session.search(query, LIMIT - apps.len());
+                let SearchResponse { results, loading: pending } =
+                    session.search(query, LIMIT - apps.len());
+                loading |= pending;
                 apps.extend(results.into_iter().take(LIMIT - apps.len()));
                 if apps.len() == LIMIT {
                     break;
@@ -246,9 +276,60 @@ impl Launcher {
             apps.extend(results.drain(..).take(LIMIT - apps.len()));
             apps
         };
+        // 插件还在查而这一轮没有新结果：上一轮列表继续顶着。空列表一旦画成“没有匹配的结果”，
+        // 结果一到窗口又撑开，每敲一键都会闪一下。
+        self.list = if loading && fresh.is_empty() {
+            if self.results.is_empty() {
+                ListState::Waiting
+            } else {
+                ListState::Previous
+            }
+        } else {
+            self.results = fresh;
+            ListState::Current
+        };
         self.selected = selection
             .and_then(|command| self.results.iter().position(|row| row.command == command))
             .unwrap_or(0);
+    }
+
+    /// 屏幕上的行数。
+    fn count(&self) -> usize {
+        self.push
+            .as_ref()
+            .map_or(self.results.len(), |push| push.items.len())
+    }
+
+    /// 屏幕上的列表是不是当前输入的答案。插件还在查询时不是，此刻的空列表不能当成“没有匹配”。
+    fn settled(&self) -> bool {
+        match &self.push {
+            Some(push) => !push.pending,
+            None => self.list == ListState::Current,
+        }
+    }
+
+    /// 屏幕上留着的是上一轮输入的列表，只是占位，不能执行。
+    fn previous(&self) -> bool {
+        match &self.push {
+            Some(push) => push.pending && !push.items.is_empty(),
+            None => self.list == ListState::Previous,
+        }
+    }
+
+    /// 结果区底部的提示。
+    fn status(&self, en: bool) -> Option<&'static str> {
+        if let Some(note) = self.note {
+            Some(note)
+        } else if self.opening.is_some() {
+            Some(tr(en, "正在打开…", "Opening…"))
+        } else if self.count() == 0
+            && self.settled()
+            && (!self.input.trim().is_empty() || self.explicit_push.is_some())
+        {
+            Some(tr(en, "没有匹配的结果", "No matching results"))
+        } else {
+            None
+        }
     }
 
     /// 消费完成的后台请求。过期任务与已关闭面板无法更新当前视图。
@@ -473,10 +554,7 @@ impl Launcher {
             }
             return Action::Escape;
         }
-        let count = self
-            .push
-            .as_ref()
-            .map_or(self.results.len(), |push| push.items.len());
+        let count = self.count();
         if up {
             self.selected = self.selected.saturating_sub(1);
         }
@@ -484,15 +562,9 @@ impl Launcher {
             self.selected = (self.selected + 1).min(count.saturating_sub(1));
         }
 
-        let status = if let Some(note) = self.note {
-            Some(note)
-        } else if self.opening.is_some() {
-            Some(tr(en, "正在打开…", "Opening…"))
-        } else if count == 0 && (!self.input.trim().is_empty() || self.explicit_push.is_some()) {
-            Some(tr(en, "没有匹配的结果", "No matching results"))
-        } else {
-            None
-        };
+        // 占位的旧列表只看不执行：它是上一个输入的结果。
+        let previous = self.previous();
+        let status = self.status(en);
         let mut clicked = None;
         if count > 0 || status.is_some() {
             if self.push.is_none() && count > 0 {
@@ -547,7 +619,7 @@ impl Launcher {
                                                 [ui.available_width(), 26.0],
                                                 button.selected(self.selected == index),
                                             );
-                                            if row.clicked() {
+                                            if row.clicked() && !previous {
                                                 clicked = Some(index);
                                             }
                                             if (up || down) && self.selected == index {
@@ -574,7 +646,7 @@ impl Launcher {
             }
         }
 
-        if (enter && count > 0) || clicked.is_some() {
+        if (enter && count > 0 && !previous) || clicked.is_some() {
             return self.choose(cfg, clicked.unwrap_or(self.selected), &ctx);
         }
         Action::Keep
@@ -584,9 +656,42 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn key(key: Key, pressed: bool) -> egui::Event {
         egui::Event::Key { key, physical_key: None, modifiers: egui::Modifiers::NONE, pressed, repeat: false }
+    }
+
+    /// 可控的搜索会话：先报“还在查”，测试放行后才给结果。
+    struct SlowSearch(Rc<RefCell<Slow>>);
+
+    #[derive(Default)]
+    struct Slow {
+        ids: Vec<&'static str>,
+        loading: bool,
+        change: SearchChange,
+    }
+
+    impl SearchSession for SlowSearch {
+        fn search(&mut self, _query: &str, _limit: usize) -> SearchResponse {
+            let slow = self.0.borrow();
+            SearchResponse {
+                results: slow
+                    .ids
+                    .iter()
+                    .map(|id| SearchResult {
+                        title: (*id).into(),
+                        command: ResultCommand::Registered(Arc::from(*id)),
+                    })
+                    .collect(),
+                loading: slow.loading,
+            }
+        }
+
+        fn poll(&mut self) -> SearchChange {
+            std::mem::take(&mut self.0.borrow_mut().change)
+        }
     }
 
     /// 用同一个 egui 上下文跑一帧启动器，返回这一帧的动作。
@@ -654,5 +759,74 @@ mod tests {
         // 提交之后原生方向键恢复作用。
         frame(&mut launcher, &cfg, &ctx, vec![key(Key::ArrowDown, true), key(Key::ArrowDown, false)], &[]);
         assert_eq!(launcher.selected(), 1);
+    }
+
+    #[test]
+    fn keeps_the_previous_list_until_the_plugin_answers() {
+        let cfg = Config::from_text("[plugins]\napp_search=false\nscreen_search=false\n");
+        let ctx = Context::default();
+        let slow = Rc::new(RefCell::new(Slow { loading: true, ..Slow::default() }));
+        let mut launcher = Launcher::new(&cfg, 0, &ctx);
+        launcher.test_session(Box::new(SlowSearch(slow.clone())));
+        frame(&mut launcher, &cfg, &ctx, Vec::new(), &[]);
+        // 第一个字母：插件还在查，手头没有行，不能提示“没有匹配的结果”。
+        frame(&mut launcher, &cfg, &ctx, vec![egui::Event::Text("g".into())], &[]);
+        assert_eq!(launcher.text(), "g");
+        assert_eq!(launcher.count(), 0);
+        assert_eq!(launcher.status(false), None);
+        // 插件回复两行。
+        slow.borrow_mut().loading = false;
+        slow.borrow_mut().ids = vec!["a", "b"];
+        slow.borrow_mut().change = SearchChange::Query;
+        frame(&mut launcher, &cfg, &ctx, Vec::new(), &[]);
+        assert_eq!(launcher.count(), 2);
+        assert_eq!(launcher.status(false), None);
+        // 再敲一个字母，插件又要查：上一轮的两行留在屏幕上，仍然不提示。
+        slow.borrow_mut().loading = true;
+        slow.borrow_mut().ids = Vec::new();
+        frame(&mut launcher, &cfg, &ctx, vec![egui::Event::Text("i".into())], &[]);
+        assert_eq!(launcher.text(), "gi");
+        assert_eq!(launcher.count(), 2);
+        assert_eq!(launcher.status(false), None);
+        // 占位的旧列表是上一个输入的结果，不能执行。
+        assert!(matches!(
+            frame(&mut launcher, &cfg, &ctx, vec![key(Key::Enter, true), key(Key::Enter, false)], &[]),
+            Action::Keep
+        ));
+        // 插件答完确实是空的，这时才提示。
+        slow.borrow_mut().loading = false;
+        slow.borrow_mut().change = SearchChange::Query;
+        frame(&mut launcher, &cfg, &ctx, Vec::new(), &[]);
+        assert_eq!(launcher.count(), 0);
+        assert_eq!(launcher.status(false), Some("没有匹配的结果"));
+        // 有最终结果时回车照常执行。
+        slow.borrow_mut().ids = vec!["a"];
+        slow.borrow_mut().change = SearchChange::Query;
+        frame(&mut launcher, &cfg, &ctx, Vec::new(), &[]);
+        assert!(matches!(
+            frame(&mut launcher, &cfg, &ctx, vec![key(Key::Enter, true), key(Key::Enter, false)], &[]),
+            Action::Run(id) if &*id == "a"
+        ));
+    }
+
+    #[test]
+    fn fresh_rows_are_runnable_while_the_plugin_adds_more() {
+        let cfg = Config::from_text("[plugins]\napp_search=false\nscreen_search=false\n");
+        let ctx = Context::default();
+        let slow = Rc::new(RefCell::new(Slow {
+            ids: vec!["a"],
+            loading: true,
+            ..Slow::default()
+        }));
+        let mut launcher = Launcher::new(&cfg, 0, &ctx);
+        launcher.test_session(Box::new(SlowSearch(slow)));
+        frame(&mut launcher, &cfg, &ctx, Vec::new(), &[]);
+        frame(&mut launcher, &cfg, &ctx, vec![egui::Event::Text("a".into())], &[]);
+        // 插件同步给了行、只是后台还在补充：这是当前输入的结果，可以直接执行。
+        assert_eq!(launcher.count(), 1);
+        assert!(matches!(
+            frame(&mut launcher, &cfg, &ctx, vec![key(Key::Enter, true), key(Key::Enter, false)], &[]),
+            Action::Run(id) if &*id == "a"
+        ));
     }
 }

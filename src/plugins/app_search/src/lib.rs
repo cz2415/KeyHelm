@@ -40,6 +40,7 @@ mod search {
         pub loading: bool,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) enum SearchChange {
         None,
         Query,

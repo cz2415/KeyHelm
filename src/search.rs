@@ -21,8 +21,7 @@ pub(crate) struct SearchResult {
 /// 插件返回已排序的结果，同时标记是否仍有后台查询。
 pub(crate) struct SearchResponse {
     pub results: Vec<SearchResult>,
-    /// 插件经 ABI 报告“还有后台查询”。宿主不再显示搜索中，只靠回调唤醒刷新，所以宿主侧不读。
-    #[allow(dead_code)]
+    /// 插件还有后台查询没完成。宿主在这期间保留上一轮列表，不把空结果当成“没有匹配”。
     pub loading: bool,
 }
 
@@ -51,8 +50,9 @@ pub(crate) fn command_results(
 }
 
 /// 索引补全时尽量保留用户选中的结果。查询回复可选中优先级最高的结果。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SearchChange {
+    #[default]
     None,
     Query,
     Index,

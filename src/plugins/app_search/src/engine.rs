@@ -154,8 +154,10 @@ impl SearchSession for AppSearch {
             self.command.as_ref()
         };
         let loading = self.scanning || matches!(command, Some((_, CommandState::Pending)));
+        // 索引里的匹配同步给出。PATH 查询未完成只说明列表之后还可能多出一项，不扣住已有结果：
+        // 扣住的话每敲一键都要先空一次，宿主只能先显示空列表再换成结果。
         let mut results = Vec::new();
-        if !loading && limit > 0 {
+        if limit > 0 {
             if let Some((_, CommandState::Ready(Some(app)))) = command {
                 results.push(app.result());
             }
@@ -171,26 +173,28 @@ impl SearchSession for AppSearch {
         }
     }
 
-    /// 接收索引分批更新，忽略快速输入期间过时的 PATH 回复。
+    /// 接收索引分批更新，忽略快速输入期间过时的 PATH 回复。一次唤醒可能排下几条，全部取完，
+    /// 否则最后一条要等到下一次重绘才生效。
     fn poll(&mut self) -> SearchChange {
-        match self.worker.updates.try_recv() {
-            Ok(SearchUpdate::Apps { apps, complete }) => {
-                self.apps = apps;
-                self.scanning = false;
-                self.shell_pending = !complete;
-                SearchChange::Index
-            }
-            Ok(SearchUpdate::Command { name, app }) => {
-                if let Some((current, state)) = &mut self.command {
-                    if *current == name {
-                        *state = CommandState::Ready(app);
-                        return SearchChange::Query;
-                    }
+        let mut change = SearchChange::None;
+        while let Ok(update) = self.worker.updates.try_recv() {
+            change = change.max(match update {
+                SearchUpdate::Apps { apps, complete } => {
+                    self.apps = apps;
+                    self.scanning = false;
+                    self.shell_pending = !complete;
+                    SearchChange::Index
                 }
-                SearchChange::None
-            }
-            Err(_) => SearchChange::None,
+                SearchUpdate::Command { name, app } => match self.command.as_mut() {
+                    Some((current, state)) if *current == name => {
+                        *state = CommandState::Ready(app);
+                        SearchChange::Query
+                    }
+                    _ => SearchChange::None,
+                },
+            });
         }
+        change
     }
 }
 
@@ -386,6 +390,65 @@ mod tests {
         let expected: Vec<_> = (0..MAX_RESULTS).collect();
         assert!(find_matches(&apps, "", MAX_RESULTS).is_empty());
         assert_eq!(find_matches(&apps, "a", MAX_RESULTS), expected);
+    }
+
+    /// 不启动后台线程的会话：索引和 PATH 状态由测试直接填，通道两端都留在手里。
+    fn idle_search(
+        apps: Vec<AppEntry>,
+        command: Option<(String, CommandState)>,
+    ) -> (AppSearch, mpsc::Receiver<String>, mpsc::Sender<SearchUpdate>) {
+        let (commands, requests) = mpsc::channel();
+        let (send, updates) = mpsc::channel();
+        let search = AppSearch {
+            worker: SearchWorker {
+                _lifetime: Arc::new(()),
+                commands,
+                updates,
+            },
+            scanning: false,
+            shell_pending: false,
+            command,
+            apps,
+        };
+        (search, requests, send)
+    }
+
+    #[test]
+    fn index_matches_are_returned_while_the_path_lookup_is_pending() {
+        let app = AppEntry::new("Git Bash".into(), AppTarget::File(PathBuf::new()));
+        let (mut search, _requests, _send) = idle_search(vec![app], None);
+        // PATH 里的 git.exe 还没查到：索引里的 Git Bash 先显示，插件只标明后台还有查询。
+        let response = search.search("git", MAX_RESULTS);
+        assert!(matches!(search.command, Some((_, CommandState::Pending))));
+        assert!(response.loading);
+        assert_eq!(
+            response
+                .results
+                .iter()
+                .map(|result| result.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Git Bash"]
+        );
+    }
+
+    #[test]
+    fn poll_takes_every_queued_update_and_skips_stale_path_replies() {
+        let (mut search, _requests, send) =
+            idle_search(Vec::new(), Some(("gi.exe".into(), CommandState::Pending)));
+        send.send(SearchUpdate::Command {
+            name: "g.exe".into(),
+            app: None,
+        })
+        .unwrap();
+        send.send(SearchUpdate::Command {
+            name: "gi.exe".into(),
+            app: None,
+        })
+        .unwrap();
+        // 过时的 g.exe 回复被跳过，同一次调用里把 gi.exe 的回复也取到。
+        assert_eq!(search.poll(), SearchChange::Query);
+        assert!(matches!(search.command, Some((_, CommandState::Ready(None)))));
+        assert_eq!(search.poll(), SearchChange::None);
     }
 
     #[test]
