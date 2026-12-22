@@ -9,7 +9,7 @@
 //! 按键映射的修饰键是包含关系, 要求得多的优先. 外部程序绑定精确匹配修饰键,
 //! 只在一次物理按下 (或第二次点击) 时触发. 这个模块只做判断.
 
-use std::{cmp::Reverse, ffi::c_void, sync::Arc};
+use std::{cmp::Reverse, ffi::c_void, path::Path, ptr, sync::Arc};
 use keyhelm_plugin_api::remap as wire;
 
 #[cfg(test)]
@@ -17,11 +17,107 @@ use keyhelm_plugin_api::remap as wire;
 mod plugin_engine;
 use crate::keys::{self, Chord, Run, Step};
 
+/// 前台窗口身份由宿主取得。路径不可读时，仍可单独按窗口类名匹配。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WindowIdentity<'a> {
+    pub exe: Option<&'a str>,
+    pub class: Option<&'a str>,
+}
+
+/// 至少包含一个约束。可用 EXE 文件名、完整路径和窗口类名进行字面匹配。
+#[derive(Clone, Debug)]
+pub struct ApplicationScope {
+    exe: String,
+    class: String,
+    full_path: bool,
+}
+
+impl ApplicationScope {
+    /// 校验设置界面和 INI 中的范围，空条件不得把规则升级成全局绑定。
+    pub fn new(exe: &str, class: &str, en: bool) -> Result<Self, String> {
+        let exe = exe.trim().replace('/', "\\");
+        let class = class.trim();
+        if exe.is_empty() && class.is_empty() {
+            return Err(keys::tr(en, "请填写 EXE 或窗口 Class。", "Enter an EXE or a window class.").into());
+        }
+        if exe.chars().any(char::is_control) || class.chars().any(char::is_control) {
+            return Err(keys::tr(en, "软件范围只能填写一行文字。", "Enter the application scope on one line.").into());
+        }
+        let full_path = Path::new(&exe).is_absolute();
+        let file = executable_name(&exe);
+        if exe.strip_prefix(r"\\?\").unwrap_or(&exe).contains(['*', '?', '"', '<', '>', '|'])
+            || (!exe.is_empty() && (file.is_empty() || file.contains(':') || (!full_path && exe.contains('\\'))))
+        {
+            return Err(keys::tr(en, "请输入 EXE 文件名或绝对路径。", "Enter an EXE filename or absolute path.").into());
+        }
+        Ok(Self { exe, class: class.into(), full_path })
+    }
+
+    pub fn exe(&self) -> &str { &self.exe }
+
+    pub fn class(&self) -> &str { &self.class }
+
+    /// 同时指定 EXE 与 Class 最优先，完整路径优先于同名的文件名规则。
+    fn priority(&self) -> (u8, bool) {
+        let has_exe = !self.exe.is_empty();
+        (2 * u8::from(has_exe) + u8::from(!self.class.is_empty()), self.full_path)
+    }
+
+    /// 只匹配可核实的条件。单独匹配 Class 不依赖进程查询成功。
+    fn matches(&self, window: WindowIdentity<'_>) -> bool {
+        (self.exe.is_empty() || window.exe.is_some_and(|exe| {
+            if self.full_path {
+                same_executable_path(&self.exe, exe)
+            } else {
+                same_selector(&self.exe, executable_name(exe))
+            }
+        })) && (self.class.is_empty() || window.class.is_some_and(|class| same_selector(&self.class, class)))
+    }
+}
+
+impl PartialEq for ApplicationScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.full_path == other.full_path && same_executable_path(&self.exe, &other.exe)
+            && same_selector(&self.class, &other.class)
+    }
+}
+
+impl Eq for ApplicationScope {}
+
+/// 前台通常提供完整路径，裸文件名条件只比较路径的最后一段。
+fn executable_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// 同一个绝对路径可能带 Win32 长路径前缀，匹配时按普通路径等价处理。
+fn same_executable_path(left: &str, right: &str) -> bool {
+    fn without_prefix(path: &str) -> (bool, &str) {
+        let Some(path) = path.strip_prefix(r"\\?\") else {
+            return (path.starts_with(r"\\"), path.strip_prefix(r"\\").unwrap_or(path));
+        };
+        if path.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\")) {
+            (true, &path[4..])
+        } else {
+            (false, path)
+        }
+    }
+    let (left_unc, left) = without_prefix(left);
+    let (right_unc, right) = without_prefix(right);
+    left_unc == right_unc && same_selector(left, right)
+}
+
+/// 常见的 ASCII 名称走无分配比较，含 Unicode 时沿用大小写折叠。
+fn same_selector(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || ((!a.is_ascii() || !b.is_ascii())
+        && a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase)))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mapping {
     pub chord: Chord,
     pub target: Target,
     pub pass: bool,
+    pub scope: Option<ApplicationScope>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,11 +196,11 @@ impl Mapping {
             if pass && !crate::commands::is_user_id(id) {
                 return Err(keys::tr(en, "只有用户命令支持放行原键", "Only user commands can pass the original key through").into());
             }
-            return Ok(Self { chord, target: Target::Command(Arc::from(id)), pass });
+            return Ok(Self { chord, target: Target::Command(Arc::from(id)), pass, scope: None });
         }
         if let Some(command) = crate::commands::PluginCommand::parse(action) {
             if pass { return Err(keys::tr(en, "插件命令不支持 [pass]", "Plugin commands do not support [pass]").into()); }
-            return Ok(Self { chord, target: Target::Plugin(Arc::new(command)), pass });
+            return Ok(Self { chord, target: Target::Plugin(Arc::new(command)), pass, scope: None });
         }
         let target = match keys::parse_run(action, en)? {
             Some(run) => Target::Run(Arc::new(run)),
@@ -117,7 +213,7 @@ impl Mapping {
                 Target::Steps(steps)
             }
         };
-        Ok(Self { chord, target, pass })
+        Ok(Self { chord, target, pass, scope: None })
     }
 }
 
@@ -128,8 +224,18 @@ pub struct Table {
 }
 
 impl Table {
-    /// 解析错误留在配置编辑器。历史配置中的完全重复项沿用原有的最后一条优先。
+    #[cfg(test)]
     pub fn build(maps: &[(String, String)], leader: Option<u16>, en: bool) -> (Table, Vec<String>) {
+        Self::build_scoped(maps, &[], leader, en)
+    }
+
+    /// 全局和指定软件共用触发语法。历史全局配置中的完全重复项仍以最后一条为准。
+    pub(crate) fn build_scoped(
+        maps: &[(String, String)],
+        scoped_maps: &[(ApplicationScope, String, String)],
+        leader: Option<u16>,
+        en: bool,
+    ) -> (Table, Vec<String>) {
         let mut out: Vec<Mapping> = Vec::new();
         let mut errs = Vec::new();
         for (n, (trig, act)) in maps.iter().enumerate() {
@@ -146,11 +252,31 @@ impl Table {
                 }),
             }
         }
+        for (n, (scope, trig, act)) in scoped_maps.iter().enumerate() {
+            match Mapping::parse(trig, act, leader, en) {
+                Ok(mut mapping) => {
+                    mapping.scope = Some(scope.clone());
+                    if out.iter().any(|other| other.scope == mapping.scope && same_trigger(other.chord, mapping.chord)) {
+                        let error = keys::tr(en, "此软件范围内的触发组合已绑定。", "This trigger is already bound in this application scope.");
+                        errs.push(format!("[map.app.{}] \"{trig}\": {error}", n + 1));
+                    } else {
+                        out.push(mapping);
+                    }
+                }
+                Err(error) => errs.push(format!("[map.app.{}] \"{trig}\": {error}", n + 1)),
+            }
+        }
         out.sort_by_key(|m| {
             let sided = (m.chord.mods & keys::SIDE_MODS).count_ones() + u32::from(m.chord.exact_key);
-            Reverse((m.chord.mods.count_ones(), sided))
+            let scope = m.scope.as_ref().map_or((0, false), ApplicationScope::priority);
+            Reverse((scope, m.chord.mods.count_ones(), sided))
         });
         (Table { maps: out }, errs)
+    }
+
+    /// 编译时指定软件的规则排在全局规则前。全局规则无需查询前台身份。
+    pub(crate) fn uses_window_scope(&self) -> bool {
+        self.maps.first().is_some_and(|mapping| mapping.scope.is_some())
     }
 }
 
@@ -182,7 +308,7 @@ pub struct Remap {
 }
 
 /// 用实际的左右键匹配限定侧的组合, 用修饰键类别匹配旧的通用写法.
-fn find(t: &Table, key: u16, mods: u16, leader: bool) -> Option<usize> {
+fn find(t: &Table, window: WindowIdentity<'_>, key: u16, mods: u16, leader: bool) -> Option<usize> {
     let generic_key = keys::norm(key);
     let classes = keys::mod_classes(mods);
     // 主键的按下也会出现在物理状态里, 但不能当成已经按住的同侧前缀.
@@ -192,6 +318,9 @@ fn find(t: &Table, key: u16, mods: u16, leader: bool) -> Option<usize> {
         let actual_key = if chord.exact_key { key } else { generic_key };
         let required_sides = chord.mods & keys::SIDE_MODS;
         if chord.leader != leader || chord.key != actual_key || required_sides & !sides != 0 {
+            return false;
+        }
+        if m.scope.as_ref().is_some_and(|scope| !scope.matches(window)) {
             return false;
         }
         match m.target {
@@ -260,25 +389,42 @@ impl Remap {
         self.on_event(table, key, up, u16::from(mods), repeat, || now)
     }
 
+    #[cfg(test)]
     pub fn on_event(&mut self, table: &Table, key: u16, up: bool, mods: u16, repeat: bool, clock: impl Fn() -> u64) -> Decision {
-        self.event(table, make_event(key, up, mods, repeat, false), clock)
+        self.on_scoped_event(table, WindowIdentity::default(), key, up, mods, repeat, false, clock)
     }
 
+    #[cfg(test)]
     pub fn on_editor_event(&mut self, table: &Table, key: u16, up: bool, mods: u16, repeat: bool, clock: impl Fn() -> u64) -> Decision {
-        self.event(table, make_event(key, up, mods, repeat, true), clock)
+        self.on_scoped_event(table, WindowIdentity::default(), key, up, mods, repeat, true, clock)
+    }
+
+    /// 匹配当前窗口，并将表中同一个索引返回给宿主，用于保持重复和抬起的一致归属。
+    pub(crate) fn on_scoped_event(
+        &mut self,
+        table: &Table,
+        window: WindowIdentity<'_>,
+        key: u16,
+        up: bool,
+        mods: u16,
+        repeat: bool,
+        editor: bool,
+        clock: impl Fn() -> u64,
+    ) -> Decision {
+        self.event(table, window, make_event(key, up, mods, repeat, editor), clock)
     }
 
     /// 普通命令绑定走宿主规则，高级规则将同一张表借给插件查询。
-    fn event<F: Fn() -> u64>(&mut self, table: &Table, event: wire::Event, clock: F) -> Decision {
+    fn event<F: Fn() -> u64>(&mut self, table: &Table, window: WindowIdentity<'_>, event: wire::Event, clock: F) -> Decision {
         let Some((api, state)) = self.runtime else {
-            if event.editor != 0 || event.up != 0 || event.repeat != 0 { return Decision::Pass; }
-            let Some(index) = find(table, event.key, event.mods, false) else { return Decision::Pass; };
+            if event.up != 0 || event.repeat != 0 { return Decision::Pass; }
+            let Some(index) = find(table, window, event.key, event.mods, false) else { return Decision::Pass; };
             let mapping = &table.maps[index];
             if let Some(mode) = mapping.builtin() { return Decision::Mode { mode, fire: true }; }
             return if mapping.is_command_binding() { Decision::Run { index, fire: true } } else { Decision::Pass };
         };
-        let context = (table, clock);
-        let returned = unsafe { (api.event)(state, event, (&context as *const (&Table, F)).cast(), query::<F>, read_clock::<F>) };
+        let context = (table, window, clock);
+        let returned = unsafe { (api.event)(state, event, ptr::from_ref(&context).cast(), query::<F>, read_clock::<F>) };
         match returned.kind {
             wire::SWALLOW => Decision::Swallow,
             wire::MAP if returned.index < table.maps.len() => Decision::Map(returned.index),
@@ -305,8 +451,8 @@ fn make_event(key: u16, up: bool, mods: u16, repeat: bool, editor: bool) -> wire
 
 /// 回调仅在本次按键处理期间借用宿主规则，插件不会持有指针。
 unsafe extern "C" fn query<F>(context: *const c_void, key: u16, mods: u16, leader: u8) -> wire::Rule {
-    let table = (*context.cast::<(&Table, F)>()).0;
-    let Some(index) = find(table, key, mods, leader != 0) else {
+    let (table, window, _) = &*context.cast::<(&Table, WindowIdentity<'_>, F)>();
+    let Some(index) = find(table, *window, key, mods, leader != 0) else {
         return wire::Rule { kind: wire::PASS, double: 0, index: 0 };
     };
     let mapping = &table.maps[index];
@@ -321,13 +467,55 @@ unsafe extern "C" fn query<F>(context: *const c_void, key: u16, mods: u16, leade
 }
 
 unsafe extern "C" fn read_clock<F: Fn() -> u64>(context: *const c_void) -> u64 {
-    ((*context.cast::<(&Table, F)>()).1)()
+    ((*context.cast::<(&Table, WindowIdentity<'_>, F)>()).2)()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keys::{ALT, CTRL, SHIFT};
+
+    #[test]
+    fn scoped_matches_choose_most_specific_then_global() {
+        let rules = [
+            ("", "editor", "up"),
+            ("notepad.exe", "", "down"),
+            ("notepad.exe", "Editor", "right"),
+            (r"C:\tools\Notepad.exe", "Editor", "home"),
+        ].map(|(exe, class, action)| (ApplicationScope::new(exe, class, true).unwrap(), "ctrl+j".into(), action.into()));
+        let (table, errors) = Table::build_scoped(&[("ctrl+j".into(), "left".into())], &rules, None, true);
+        assert!(errors.is_empty());
+        assert!(table.uses_window_scope());
+        let mut remap = Remap::new(None);
+        for (exe, class, action) in [
+            (Some(r"C:\TOOLS\NOTEPAD.EXE"), Some("editor"), "home"),
+            (Some(r"\\?\C:\TOOLS\NOTEPAD.EXE"), Some("editor"), "home"),
+            (Some(r"D:\Notepad.exe"), Some("EDITOR"), "right"),
+            (Some(r"D:\Notepad.exe"), Some("Other"), "down"),
+            (None, Some("editor"), "up"),
+            (Some(r"D:\Other.exe"), None, "left"),
+            (None, None, "left"),
+        ] {
+            let window = WindowIdentity { exe, class };
+            let Decision::Map(index) = remap.on_scoped_event(&table, window, b'J'.into(), false, CTRL.into(), false, false, || 0) else {
+                panic!("no mapping for {window:?}");
+            };
+            assert_eq!(table.maps[index].target, Target::Steps(parse_action(action).unwrap()));
+        }
+    }
+
+    #[test]
+    fn scoped_rejects_duplicate_trigger_only_within_the_same_scope() {
+        let rules = [
+            ("Reader.exe", "", "ctrl+j", "up"),
+            ("reader.EXE", "", "ctrl+j*2", "down"),
+            ("Reader.exe", "Document", "ctrl+j", "right"),
+        ].map(|(exe, class, trigger, action)| (ApplicationScope::new(exe, class, true).unwrap(), trigger.into(), action.into()));
+        let (table, errors) = Table::build_scoped(&[("ctrl+j".into(), "left".into())], &rules, None, true);
+        assert_eq!(table.maps.len(), 3);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("[map.app.2]"));
+    }
 
     // 测试里的用例都是中文的报错
     fn parse_action(s: &str) -> Result<Vec<Step>, String> {

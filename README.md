@@ -12,7 +12,7 @@ KeyHelm lets you launch apps and control Windows from the keyboard. Press `Ctrl`
 
 KeyHelm runs in the system tray when you close Settings. Click the tray icon to reopen Settings, or right-click it and choose **Exit** to stop KeyHelm. Use `KeyHelm.exe --background` for silent startup or `KeyHelm.exe settings` to open Settings directly.
 
-The launcher hotkey also works while Settings is open; the launcher appears on top, and opening Settings puts the launcher away. The launcher and Settings appear fully drawn, without a fade-in or a blank flash. If the interface fails to start, KeyHelm reports it as a tray notification. Drag the left or right edge of the launcher to change its width; the height always follows the content. The width is kept until KeyHelm exits.
+The launcher hotkey also works while Settings is open; the launcher appears on top, and opening Settings puts the launcher away. The launcher and Settings appear fully drawn, without a fade-in or a blank flash. If the interface fails to start, KeyHelm reports it as a tray notification. Drag the left or right edge of the launcher to change its width; the height always follows the content. The width is kept until KeyHelm exits. While a search plugin is still working, the launcher keeps the previous results on screen instead of flashing **No matching results**; the message appears only once the search has finished with nothing to show.
 
 Choose the app theme in **Settings → Appearance**. To adjust screen label colors, fonts, or spacing, open **Settings → Plugins → Installed → Screen Labels** and choose **Save label appearance** after previewing your changes.
 
@@ -29,6 +29,16 @@ Leader shortcuts from **Advanced remapping** work in the search box as well: hol
 Plugins can supply dynamic results through `onMainPush`. For example, after installing the starter plugin, enter `@demo.snippets/search meeting` to see results as you type. Panels open inside the launcher. Use **Detach window** to move a panel into its own window, **Return to launcher** to move it back, or `Esc` to leave it.
 
 Choose **Run command** in **Settings → Shortcuts** to bind a command to a shortcut, including Leader and double-tap shortcuts when Advanced remapping is enabled. Search by alias when selecting a command. KeyHelm saves its full name, so alias changes leave shortcuts valid. Existing shortcuts that start programs or run scripts are migrated to user commands.
+
+## Shortcut scope
+
+In **Settings → Shortcuts**, use **Record** and press the desired key combination in the Settings window. Press and release a modifier by itself to record it. With Advanced remapping enabled, hold the Leader key and press another key to record a Leader shortcut.
+
+Text fields in the launcher, Settings, and plugin windows support the system clipboard and bound Leader editing shortcuts.
+
+Choose **Global** to use a shortcut in any app, including the launcher and plugin windows. Choose **Specific application** to match an EXE filename, an absolute EXE path, a Windows window class, or both conditions together. **Choose an open window** can fill in its executable and class. If several bindings match, KeyHelm tries EXE + Class, EXE, Class, then Global. A full path takes precedence over a filename at the same scope. The launcher's own trigger and the screen mode's emergency exit remain reserved.
+
+Windows can block input to an elevated target when KeyHelm runs without elevation. Shortcuts cannot intercept the secure desktop or Ctrl+Alt+Delete.
 
 ## Official plugins
 

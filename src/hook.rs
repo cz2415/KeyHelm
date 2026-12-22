@@ -13,13 +13,15 @@
 //!
 //! 不在模式里的时候, 每个按键先过一遍快捷键映射 (remap.rs): Leader 键按着再按别的键, 发预设的一串按键.
 //!
-//! 托盘菜单开着、设置窗口在前台、或者在录制按键: 这时的按键是给它们的, 一律放行.
+//! 用户绑定先于各界面的普通按键分发；设置的录制期间由录制器收集物理按键.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::Ordering::Relaxed;
+#[cfg(test)]
+use std::sync::mpsc;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -30,6 +32,7 @@ use crate::activation_keys::{ActivationKeys, Bindings};
 use crate::app::{Shared, View, WM_QUIT_REQ, WM_RENDER, WM_SCAN, WM_SCAN_DONE};
 use crate::commands::WindowCommand;
 use crate::config::Config;
+use crate::foreground::Foreground;
 use crate::input::{self, Action, Cmd, KeyBatch, KeyEvent, MAGIC};
 use crate::keys;
 use crate::logic::{chip, Mods, Step};
@@ -47,37 +50,6 @@ const REFRESH_MS: u32 = 250;
 /// 钩子只投递命令，由主线程消息循环执行窗口操作。
 const WM_RUN_COMMAND: u32 = WM_APP + 6;
 const WM_RELOAD_PLUGINS: u32 = WM_APP + 7;
-const WM_RECORD_SETTINGS: u32 = WM_APP + 9;
-
-/// 录制结果由 egui 线程轮询。关闭或离开设置时释放对象即取消。
-pub(crate) struct SettingsRecording {
-    receiver: Receiver<Option<(u16, u16)>>,
-    active: Arc<AtomicBool>,
-}
-
-impl SettingsRecording {
-    /// 查询一次录制；按下单键录制时用 Esc 取消并返回 None。
-    pub(crate) fn try_result(&self) -> Result<Option<(u16, u16)>, TryRecvError> {
-        self.receiver.try_recv()
-    }
-}
-
-impl Drop for SettingsRecording {
-    fn drop(&mut self) {
-        self.active.store(false, Relaxed);
-    }
-}
-
-/// 系统窗口消息只负责唤醒钩子线程，跨线程数据保存在进程内。
-struct RecordingRequest {
-    chord: bool,
-    leader: Option<u16>,
-    reply: Sender<Option<(u16, u16)>>,
-    active: Arc<AtomicBool>,
-}
-
-static RECORDING_REQUEST: Mutex<Option<RecordingRequest>> = Mutex::new(None);
-
 #[derive(Default)]
 enum LaunchGesture {
     #[default]
@@ -164,29 +136,18 @@ enum ScanDisplay {
     Refresh,
 }
 
-/// 录制按键时，接下来的实体按键交给设置会话。
-#[derive(Clone, Copy)]
-struct Rec {
-    /// 真: 支持组合键并允许录制 Esc; 假: 录一个键, Esc 取消.
-    chord: bool,
-    leader: Option<u16>,
-    /// 最后按下的前缀键, 以及它按下时其他已按住的前缀.
-    candidate: Option<(usize, u16)>,
-}
-
-/// 区分本次录制的按键和上次结束后仍未抬起的按键.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecKey {
-    Free,
-    Recording,
-    AwaitingRelease,
-}
-
 /// 从按下到抬起固定按键的放行策略, 即便期间松了修饰键或更改设置.
 struct RunKey {
     code: usize,
     pass: bool,
     on_release: Option<Invocation>,
+}
+
+/// 已匹配的主键在连发时沿用首次按下的规则，切窗后停止发动作。
+#[derive(Clone, Copy)]
+struct HeldMapping {
+    index: usize,
+    window: Hw,
 }
 
 struct HookState {
@@ -215,8 +176,8 @@ struct HookState {
     launch_gesture: LaunchGesture,
     cfg: Arc<Config>,
     remap: Remap,
-    launcher_remap: bool,
-    editor_table: crate::plugins::remap::Table,
+    foreground: Foreground,
+    held_maps: [Option<HeldMapping>; 256],
     /// Leader 首次按下的原始键；需要补发时保留其扫描码。
     leader_down: Option<KeyEvent>,
     run_keys: Vec<RunKey>,
@@ -226,10 +187,6 @@ struct HookState {
     base: Arc<Vec<Hint>>,
     /// 钩子线程那个只收消息的窗口, 定时器挂在它上面.
     ctrl: HWND,
-    rec: Option<Rec>,
-    settings_recording: Option<RecordingRequest>,
-    /// 录制时吞掉按下的键, 之后的自动重复和抬起也归这次录制处理.
-    rec_held: [RecKey; 256],
 }
 
 thread_local! {
@@ -291,21 +248,6 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             reload_config();
             LRESULT(0)
         }
-        WM_RECORD_SETTINGS => {
-            let request = RECORDING_REQUEST.lock().unwrap().take();
-            if let Some(request) = request.filter(|request| request.active.load(Relaxed)) {
-                with_state(|state| {
-                    state.finish_recording();
-                    state.rec = Some(Rec {
-                        chord: request.chord,
-                        leader: request.leader,
-                        candidate: None,
-                    });
-                    state.settings_recording = Some(request);
-                });
-            }
-            LRESULT(0)
-        }
         WM_QUIT_REQ => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -348,18 +290,15 @@ impl HookState {
             vis: 0,
             mask_win_up: 0,
             launch_gesture: LaunchGesture::default(),
-            editor_table: editor_table(&cfg),
             cfg,
             remap,
-            launcher_remap: false,
+            foreground: Foreground::default(),
+            held_maps: [None; 256],
             leader_down: None,
             run_keys: Vec::new(),
             detector: Detector::Window,
             base: Arc::default(),
             ctrl: HWND::default(),
-            rec: None,
-            settings_recording: None,
-            rec_held: [RecKey::Free; 256],
         }
     }
 
@@ -390,7 +329,8 @@ impl HookState {
                 key.on_release = None;
             }
             self.remap = Remap::with_plugin(cfg.leader, cfg.leader_wait, cfg.plugins.remap_enabled());
-            self.editor_table = editor_table(&cfg);
+            self.foreground = Foreground::default();
+            self.held_maps.fill(None);
         } else if binding_changed && self.remap.owned_leader().is_some_and(|key| bindings.contains(key)) {
             // 新入口刚好是按住的旧 Leader，等它松开再接管。
             self.keep_leader_release();
@@ -427,22 +367,8 @@ impl HookState {
         if code >= 256 {
             return false;
         }
-        // 窗口已关闭、失焦或取消录制时，下一键照常交给前台应用。
-        if self.settings_recording.as_ref().is_some_and(|request| !request.active.load(Relaxed)) {
-            self.finish_recording();
-        }
         let repeat = !up && self.held[code];
         self.held[code] = !up;
-
-        // F24 留作自测的探针键: 记下到达时刻, 不放行.
-        #[cfg(any(test, feature = "diagnostics"))]
-        if code == vk::F24 && !self.activation.bindings.contains(code as u16) {
-            self.launch_gesture.block(self.key_mods);
-            if !up {
-                self.shared.f24_ns.store(self.shared.now_ns(), Relaxed);
-            }
-            return true;
-        }
 
         let bit = keys::trigger_mod(code as u16);
         if bit != 0 {
@@ -460,6 +386,28 @@ impl HookState {
             if self.alt_down && !matches!(code, vk::MENU | vk::LMENU | vk::RMENU) {
                 self.alt_other = true;
             }
+        }
+
+        // 录制期间绕过快捷键；录制前已被其他模式接管的按键仍由原归属收尾。
+        if !self.owns_key(code) {
+            if let Some(swallow) = crate::settings_egui::recording::hook_key(event.vk, up, repeat) {
+                self.launch_gesture.block(self.key_mods);
+                if !swallow {
+                    self.note_visible(event);
+                    self.shared.keyboard.note_delivered(event);
+                }
+                return swallow;
+            }
+        }
+
+        // F24 留作自测探针；设置录制能照常录下它。
+        #[cfg(any(test, feature = "diagnostics"))]
+        if code == vk::F24 && !self.activation.bindings.contains(event.vk) {
+            self.launch_gesture.block(self.key_mods);
+            if !up {
+                self.shared.f24_ns.store(self.shared.now_ns(), Relaxed);
+            }
+            return true;
         }
 
         let swallow = self.launcher_key(code, up, repeat) || self.dispatch_event(event, repeat);
@@ -487,7 +435,7 @@ impl HookState {
     fn launcher_key(&mut self, code: usize, up: bool, repeat: bool) -> bool {
         let Some(chord) = self.cfg.launcher else { return false };
         if self.mode.is_some() || self.activation.any_held() || self.remap.leader_held() ||
-            self.rec.is_some() || self.rec_held[code] != RecKey::Free || tray::paused() ||
+            self.owns_key(code) ||
             desktop_ui::launcher_open()
         {
             self.launch_gesture.block(self.key_mods);
@@ -512,10 +460,12 @@ impl HookState {
         }
     }
 
-    /// 测试录制状态机时跳过外层的物理键跟踪。
-    #[cfg(test)]
-    fn dispatch(&mut self, code: usize, up: bool, repeat: bool) -> bool {
-        self.dispatch_event(KeyEvent::virtual_key(code as u16, up), repeat)
+    /// 已归属的按键不能由录制、启动器手势或其他模式接走后半段。
+    fn owns_key(&self, code: usize) -> bool {
+        self.swallowed[code] || self.activation.owns(code as u16)
+            || self.layer_owned[code] || self.remap_owned[code] || self.hint_owned[code]
+            || self.remap.owned_leader() == Some(code as u16)
+            || self.run_keys.iter().any(|key| key.code == code)
     }
 
     fn dispatch_event(&mut self, event: KeyEvent, repeat: bool) -> bool {
@@ -540,12 +490,6 @@ impl HookState {
                 return !key.pass;
             }
             return !self.run_keys[i].pass;
-        }
-        if self.rec_held[code] != RecKey::Free {
-            if up {
-                let _ = self.record_release(code);
-            }
-            return true;
         }
         // 选中目标后模式可能已经结束，长按和抬起仍属于刚才的命令。
         if self.swallowed[code] {
@@ -573,69 +517,53 @@ impl HookState {
         }
         if self.remap_owned[code] && up {
             self.remap_owned[code] = false;
+            self.held_maps[code] = None;
             return true;
         }
-        if self.rec.is_some() {
-            // 录制开始前已按住的键保持放行, 只录制新的按下事件.
-            if up || repeat {
-                return false;
-            }
-            let _ = self.record_press(code);
-            return true;
+        // Esc 保留为屏幕模式的退出键。Ctrl+Alt 停止模式，但不遮掉用户绑定的 Ctrl+Alt+字母。
+        if code == vk::ESC && self.mode.is_some() && !up && !repeat
+            && keys::mod_classes(self.key_mods) == 0 {
+            return self.on_mode_key(code, false);
         }
-        let launcher_editor = desktop_ui::editor_active() && !tray::paused() && self.mode.is_none();
-        if self.launcher_remap != launcher_editor {
-            self.launcher_remap = launcher_editor;
-            let releasing_leader = up && self.remap.owned_leader() == Some(event.vk);
-            self.keep_leader_release();
-            Self::retire_keys(&mut self.remap_owned, &mut self.swallowed);
-            self.remap.reset();
-            self.leader_down = None;
-            if releasing_leader || self.swallowed[code] {
-                if up { self.swallowed[code] = false; }
-                return true;
-            }
-        }
-        if launcher_editor {
-            return self.on_editor_key(event, repeat);
-        }
-        if !Self::accepts_shortcuts() {
-            if self.hint_owned[code] {
-                if up {
-                    self.hint_owned[code] = false;
-                    self.alt_down = false;
-                }
-                return true;
-            }
-            if self.remap.owned_leader() == Some(code as u16) {
-                if up {
-                    self.remap.reset();
-                }
-                return true;
-            }
-            return self.remap_owned[code];
-        }
-        let activation = self.activation.bindings.contains(code as u16);
-        // 应急通道始终可用，并停止正在持续移动的鼠标。
-        if self.mods.ctrl && self.mods.alt {
-            let owned = self.hint_owned[code] || self.remap.owned_leader() == Some(code as u16);
-            // 若用户把 Ctrl 或 Alt 设为入口键，应急组合仍需收到完整的按下和抬起。
-            let key = [self.activation.screen_key(), self.activation.mouse_key()]
-                .into_iter().flatten()
-                .find(|&key| keys::mod_bit(key).is_some_and(|bit| bit & (keys::CTRL | keys::ALT) != 0));
-            let owned = owned || self.remap_owned[code];
-            let replayed = key.is_some_and(|vk| self.replay_prefix(vk, (!owned).then_some(event)));
+        let emergency = self.mods.ctrl && self.mods.alt;
+        if emergency && keys::mod_bit(event.vk).is_some() {
             if self.activation.mouse_held() {
                 self.stop_mouse_layer();
             }
             if self.mode.is_some() {
                 self.exit();
             }
-            if owned && up {
-                self.swallowed[code] = false;
-                self.remap.reset();
+        }
+
+        let local_modes = Self::accepts_shortcuts();
+        let activation = local_modes && self.activation.bindings.contains(event.vk);
+        // 兼容旧配置把同一个键同时设为入口和 Leader 的情形。
+        let entry_leader = activation && self.cfg.leader == Some(event.vk)
+            && self.remap.owned_leader() != Some(event.vk);
+        if !self.hint_owned[code] && !entry_leader {
+            if let Some(swallow) = self.on_map_key(event, repeat) {
+                if !swallow && !up && !repeat {
+                    let prefix = self.activation.mouse_key().filter(|&key| self.activation.owns(key))
+                        .or_else(|| self.activation.screen_key());
+                    return self.replay_activation_prefix(prefix, event);
+                }
+                return swallow;
             }
-            return owned || replayed;
+        }
+
+        if !local_modes {
+            if self.hint_owned[code] && up {
+                self.hint_owned[code] = false;
+                self.alt_down = false;
+                return true;
+            }
+            return self.hint_owned[code];
+        }
+        if emergency {
+            let key = [self.activation.screen_key(), self.activation.mouse_key()]
+                .into_iter().flatten()
+                .find(|&key| keys::mod_bit(key).is_some_and(|bit| bit & (keys::CTRL | keys::ALT) != 0));
+            return key.is_some_and(|vk| self.replay_prefix(vk, Some(event)));
         }
         if activation && !self.hint_owned[code] {
             if up || repeat {
@@ -678,36 +606,6 @@ impl HookState {
                     }
                     return true;
                 }
-                // 标签模式里 leader 映射照常有效 (如 Space+hjkl 挪动标签)
-                if self.cfg.plugins.remap_enabled()
-                    && (Some(code as u16) == self.cfg.leader || self.remap.leader_held())
-                {
-                    match self.map_decision(code, up, repeat) {
-                        Decision::Map(i) => {
-                            let arrow = self.cfg.table.maps.get(i).and_then(|m| match &m.target {
-                                Target::Steps(steps) => match steps.as_slice() {
-                                    [keys::Step::Key { mods: 0 | keys::SHIFT, vk }]
-                                    if matches!(*vk as usize, vk::LEFT | vk::RIGHT | vk::UP | vk::DOWN) =>
-                                        Some(*vk as usize),
-                                    _ => None,
-                                },
-                                _ => None,
-                            });
-                            if let Some(dir) = arrow {
-                                self.on_view_key(dir, false);
-                                return true;
-                            }
-                            return self.fire_map(i);
-                        }
-                        Decision::Mode { mode, fire } => return self.mode_key(code, mode, fire),
-                        Decision::Swallow | Decision::PendingMap | Decision::Leader => return true,
-                        Decision::Pass | Decision::LeaderThenPass | Decision::Run { .. } => {
-                            if Some(code as u16) == self.cfg.leader {
-                                return true;
-                            }
-                        }
-                    }
-                }
             }
             // Tab 和方向键允许按住自动重复
             if self.hint_owned[code] {
@@ -725,21 +623,7 @@ impl HookState {
             return self.on_mode_key(code, up);
         }
         if self.activation.mouse_held() {
-            // 移动键 (两用时是触发键) 按着时的别的键: 有快捷键映射的先走映射 (比如 win+c).
-            // Leader 键不算, 照常过去 (Win+Space 换输入法之类); 其余的键, 是移动层的就用, 不是就还原成组合键.
-            if self.cfg.leader != Some(code as u16) {
-                match self.map_decision(code, up, repeat) {
-                    Decision::Map(i) => return self.fire_map(i),
-                    Decision::Mode { mode, fire } => return self.mode_key(code, mode, fire),
-                    Decision::Run { index, fire } => return self.run_key(code, index, fire),
-                    Decision::PendingMap => return true,
-                    _ => {}
-                }
-            }
             return self.on_layer_key(event, repeat);
-        }
-        if self.on_map_key(event, repeat) || self.remap_owned[code] {
-            return true;
         }
         if !up && !repeat {
             return self.replay_activation_prefix(self.activation.screen_key(), event);
@@ -747,140 +631,98 @@ impl HookState {
         false
     }
 
-    /// 录制新的按下事件. 普通键立刻完成, 前缀键先等另一个主键或自己的抬起.
-    fn record_press(&mut self, code: usize) -> Option<(usize, u16)> {
-        let rec = self.rec.as_mut()?;
-        let mut mods = 0;
-        if rec.chord {
-            for (key, held) in self.rec_held.iter().enumerate() {
-                if *held == RecKey::Recording {
-                    // 已配置的 Leader 用专用位, 即便该键本身也是修饰键.
-                    mods |= if Some(key as u16) == rec.leader { keys::REC_LEADER } else { keys::trigger_mod(key as u16) };
-                }
-            }
-        }
-        self.rec_held[code] = RecKey::Recording;
-        if rec.chord && (Some(code as u16) == rec.leader || keys::mod_bit(code as u16).is_some()) {
-            rec.candidate = Some((code, mods));
-            return None;
-        }
-        let key = if !rec.chord && code == vk::ESC { usize::MAX } else { code };
-        self.recorded(key, mods)
-    }
-
-    /// 候选主键抬起时用它按下时的前缀. 单独按 Leader 仍继续等待下一组按键.
-    fn record_release(&mut self, code: usize) -> Option<(usize, u16)> {
-        let held = std::mem::replace(&mut self.rec_held[code], RecKey::Free);
-        if held != RecKey::Recording {
-            return None;
-        }
-        let rec = self.rec.as_mut()?;
-        let (key, mods) = rec.candidate?;
-        if key != code {
-            return None;
-        }
-        rec.candidate = None;
-        if mods == 0 && Some(key as u16) == rec.leader {
-            return None;
-        }
-        self.recorded(key, mods)
-    }
-
-    /// 将 egui 的录制结果交给对应的窗口会话。
-    fn recorded(&mut self, key: usize, mods: u16) -> Option<(usize, u16)> {
-        if let Some(request) = self.settings_recording.take() {
-            let result = u16::try_from(key).ok().map(|key| (key, mods));
-            let _ = request.reply.send(result);
-        }
-        self.finish_recording();
-        Some((key, mods))
-    }
-
-    /// 完成或取消录制后, 仍持续吞掉已拦截按键的重复和抬起.
-    fn finish_recording(&mut self) {
-        self.rec = None;
-        self.settings_recording = None;
-        for held in &mut self.rec_held {
-            if *held == RecKey::Recording {
-                *held = RecKey::AwaitingRelease;
-            }
-        }
-    }
-
-    /// 快捷键映射 (不在任何模式里的时候).
-    fn on_map_key(&mut self, event: KeyEvent, repeat: bool) -> bool {
+    /// 所有前台界面使用同一张表。返回 Some(false) 表示规则已匹配并要求放行原键。
+    fn on_map_key(&mut self, event: KeyEvent, repeat: bool) -> Option<bool> {
         let code = usize::from(event.vk);
-        let up = event.up;
-        let d = self.map_decision(code, up, repeat);
-        if !up && !repeat && self.remap.owned_leader() == Some(event.vk) {
-            self.leader_down = Some(event);
+        let owns_leader = self.remap.owned_leader() == Some(event.vk);
+        if repeat && owns_leader {
+            // 已按住的 Leader 不交给旧版插件的编辑器自动重复分支，直到物理抬起。
+            return Some(true);
         }
-        match d {
-            Decision::Pass => false,
-            Decision::Swallow | Decision::PendingMap => true,
-            // 普通打字时必须让补发的 Leader 排在紧随其后的主键之前。
-            Decision::Leader | Decision::LeaderThenPass => {
-                let down = self.leader_down.take().filter(|key| self.cfg.leader == Some(key.vk))
-                    .or_else(|| self.cfg.leader.map(|vk| KeyEvent::virtual_key(vk, false)));
-                if d == Decision::LeaderThenPass {
-                    return down.is_some_and(|down| self.queue_keys(KeyBatch::new([down, down.released(), event])));
+        if repeat && self.remap_owned[code] {
+            if let Some(held) = self.held_maps[code] {
+                let (window, changed) = self.foreground.update(self.cfg.table.uses_window_scope());
+                if changed {
+                    self.remap.cancel_double_tap();
                 }
-                if let Some(down) = down {
-                    self.queue_keys(KeyBatch::new([down, event]));
+                let chord = self.cfg.table.maps[held.index].chord;
+                if held.window == window && (!chord.leader || self.remap.leader_held()) {
+                    self.fire_map(held.index, window);
+                } else {
+                    self.held_maps[code] = None;
                 }
-                true
             }
-            Decision::Map(i) => self.fire_map(i),
-            Decision::Mode { mode, fire } => self.mode_key(code, mode, fire),
-            Decision::Run { index, fire } => self.run_key(code, index, fire),
+            return Some(true);
         }
-    }
-
-    /// 启动器输入框只应用文字编辑键序列，文件、插件和屏幕动作留给正常快捷键入口。
-    fn on_editor_key(&mut self, event: KeyEvent, repeat: bool) -> bool {
-        if self.editor_table.maps.is_empty() { return false; }
-        let code = usize::from(event.vk);
-        let owner = self.remap.owned_leader();
-        if repeat && owner != Some(event.vk) && !self.remap_owned[code] { return false; }
-        let decision = self.remap.on_editor_event(&self.editor_table, event.vk, event.up,
-            self.key_mods, repeat, || self.shared.now_ns() / 1_000_000);
-        if !event.up && !repeat && self.remap.owned_leader() == Some(event.vk) {
+        if repeat || (event.up && !owns_leader)
+            || (self.cfg.table.maps.is_empty() && !self.cfg.plugins.remap_enabled()) {
+            return None;
+        }
+        let (window, changed) = self.foreground.update(self.cfg.table.uses_window_scope());
+        if changed {
+            self.remap.cancel_double_tap();
+        }
+        // 普通窗口保留单点和未匹配 Leader 的原生输入，活动模式仍消费自己的普通操作。
+        let editor = self.mode.is_none();
+        let decision = self.remap.on_scoped_event(
+            &self.cfg.table, self.foreground.identity(), event.vk, event.up,
+            self.key_mods, repeat, editor, || self.shared.now_ns() / 1_000_000,
+        );
+        if !event.up && self.remap.owned_leader() == Some(event.vk) {
             self.leader_down = Some(event);
         }
         match decision {
-            Decision::Swallow | Decision::PendingMap => {
-                if !event.up && self.cfg.leader != Some(event.vk) { self.remap_owned[code] = true; }
-                true
+            Decision::Pass => None,
+            Decision::Swallow => Some(true),
+            Decision::PendingMap => {
+                if self.remap.owned_leader() != Some(event.vk) {
+                    self.remap_owned[code] = true;
+                }
+                Some(true)
             }
             Decision::Leader | Decision::LeaderThenPass => {
-                let Some(down) = self.leader_down.take() else { return false; };
-                if matches!(decision, Decision::Leader) {
-                    self.queue_keys(KeyBatch::new([down, event]))
-                } else {
-                    self.queue_keys(KeyBatch::new([down, down.released(), event]))
+                let down = self.leader_down.take().filter(|key| self.cfg.leader == Some(key.vk));
+                if !editor && self.mode.is_some() {
+                    return (decision == Decision::Leader).then_some(true);
                 }
+                Some(down.is_some_and(|down| {
+                    let batch = if decision == Decision::Leader {
+                        KeyBatch::new([down, event])
+                    } else {
+                        KeyBatch::new([down, down.released(), event])
+                    };
+                    let queued = self.queue_keys(batch);
+                    if queued && decision == Decision::LeaderThenPass && event.vk != down.vk {
+                        // 补发批次已包含 Leader 抬起，物理抬起不能再次传到应用。
+                        let leader = usize::from(down.vk);
+                        self.swallowed[leader] = self.held[leader];
+                    }
+                    queued
+                }))
             }
             Decision::Map(index) => {
-                let Target::Steps(steps) = &self.editor_table.maps[index].target else { return false; };
-                if !event.up && self.cfg.leader != Some(event.vk) { self.remap_owned[code] = true; }
-                desktop_ui::launcher_keys(steps.clone());
-                true
+                if self.remap.owned_leader() != Some(event.vk) {
+                    self.remap_owned[code] = true;
+                    self.held_maps[code] = Some(HeldMapping { index, window });
+                }
+                self.fire_map(index, window);
+                Some(true)
             }
-            _ => false,
+            Decision::Mode { mode, fire } => Some(self.mode_key(code, mode, fire)),
+            Decision::Run { index, fire } => Some(self.run_key(code, index, fire, window)),
         }
     }
 
     /// 按住只执行一次. 放行时等到释放主键才启动, 让前台应用先收到按下事件.
-    fn run_key(&mut self, code: usize, index: usize, fire: bool) -> bool {
+    fn run_key(&mut self, code: usize, index: usize, fire: bool, window: Hw) -> bool {
         let mapping = &self.cfg.table.maps[index];
-        let invocation = fire.then(|| self.submit_binding(mapping)).flatten();
+        let invocation = fire.then(|| self.submit_binding(mapping, window.0)).flatten();
         self.run_keys.push(RunKey { code, pass: mapping.pass, on_release: invocation });
         !mapping.pass
     }
 
     /// 放行原键时保留匹配时的进程参数，并在按键抬起后按输入队列顺序提交。
-    fn submit_binding(&self, mapping: &crate::plugins::remap::Mapping) -> Option<Invocation> {
-        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+    fn submit_binding(&self, mapping: &crate::plugins::remap::Mapping, foreground: isize) -> Option<Invocation> {
         let run = match &mapping.target {
             Target::Command(id) if crate::commands::is_user_id(id) => self.cfg.user_command(id)?.run.clone(),
             Target::Command(id) => {
@@ -903,32 +745,31 @@ impl HookState {
         }
     }
 
-    /// 问映射状态机: 这个按键对应哪条映射.
-    fn map_decision(&mut self, code: usize, up: bool, repeat: bool) -> Decision {
-        let owned_leader = self.remap.owned_leader() == Some(code as u16);
-        if (self.cfg.table.maps.is_empty() && !self.cfg.plugins.remap_enabled())
-            || (repeat && !owned_leader && !self.remap_owned[code]) {
-            return Decision::Pass;
+    /// 同一个映射按动作路由。标签移动和宿主编辑键在本进程处理，其他动作走串行输入线程。
+    fn fire_map(&mut self, index: usize, window: Hw) {
+        let mapping = &self.cfg.table.maps[index];
+        let Target::Steps(steps) = &mapping.target else { return };
+        if mapping.scope.is_some() && unsafe { GetForegroundWindow() } != window.get() {
+            return;
         }
-        let decision = self.remap.on_event(
-            &self.cfg.table, code as u16, up, self.key_mods, repeat,
-            || self.shared.now_ns() / 1_000_000,
-        );
-        if !up && self.remap.owned_leader() != Some(code as u16)
-            && matches!(decision, Decision::Map(_) | Decision::PendingMap)
-        {
-            self.remap_owned[code] = true;
+        self.mask_win_up |= self.vis & self.key_mods & input::WIN_MODS;
+        if matches!(&self.mode, Some(Mode::Hints(_))) {
+            if let [keys::Step::Key { mods: 0 | keys::SHIFT, vk }] = steps.as_slice() {
+                if matches!(usize::from(*vk), vk::LEFT | vk::RIGHT | vk::UP | vk::DOWN) {
+                    self.on_view_key(usize::from(*vk), false);
+                    return;
+                }
+            }
         }
-        decision
-    }
-
-    /// 发出第 `i` 条映射的动作. 吞掉这个键.
-    fn fire_map(&mut self, i: usize) -> bool {
-        if let Some(Target::Steps(steps)) = self.cfg.table.maps.get(i).map(|m| &m.target) {
-            self.mask_win_up |= self.vis & self.key_mods & input::WIN_MODS;
-            let _ = self.tx.send(Cmd::Act(Action::Seq(steps.clone())));
+        if self.mode.is_none() && desktop_ui::try_host_keys(window, steps) {
+            return;
         }
-        true
+        let action = if mapping.scope.is_some() {
+            Cmd::WindowSeq(window, steps.clone())
+        } else {
+            Cmd::Act(Action::Seq(steps.clone()))
+        };
+        let _ = self.tx.send(action);
     }
 
     /// 在模式切换前登记已消费的主键和 Leader，确保按下和抬起成对处理。
@@ -1001,7 +842,7 @@ impl HookState {
         }
     }
 
-    /// 搜索框、设置或托盘占用键盘时，只结清已有按键。
+    /// 宿主窗口和菜单内不启动标签或鼠标层；用户绑定由全局入口独立匹配。
     fn accepts_shortcuts() -> bool {
         !tray::paused() && !desktop_ui::foreground() && !desktop_ui::launcher_open()
     }
@@ -1016,7 +857,7 @@ impl HookState {
             self.release_activation(event);
             return;
         }
-        if press.other || !Self::accepts_shortcuts() || self.rec.is_some() {
+        if press.other || !Self::accepts_shortcuts() || crate::settings_egui::recording::owns_foreground() {
             return;
         }
         if press.roles.screen {
@@ -1391,14 +1232,6 @@ impl HookState {
 
 }
 
-/// 复用主映射的解析结果，将输入框规则限制为纯键盘操作。
-fn editor_table(cfg: &Config) -> crate::plugins::remap::Table {
-    let maps = cfg.table.maps.iter().filter(|mapping|
-        matches!(&mapping.target, Target::Steps(steps) if steps.iter().all(|step|
-            matches!(step, keys::Step::Key { .. })))).cloned().collect();
-    crate::plugins::remap::Table { maps }
-}
-
 pub struct Installed {
     hook: HHOOK,
     ctrl: HWND,
@@ -1617,40 +1450,15 @@ pub fn reload_config() {
     apply_config(Arc::new(Config::load()));
 }
 
-/// 从 egui 窗口线程开始物理键录制，由钩子线程采集按键和左右修饰键。
-pub(crate) fn request_settings_recording(chord: bool, leader: Option<u16>) -> Option<SettingsRecording> {
-    let (reply, receiver) = mpsc::channel();
-    let active = Arc::new(AtomicBool::new(true));
-    let mut pending = RECORDING_REQUEST.lock().unwrap();
-    *pending = Some(RecordingRequest { reply, chord, leader, active: active.clone() });
-    if !matches!(message(WM_RECORD_SETTINGS, WPARAM(0)), Ok(true)) {
-        pending.take();
-        return None;
-    }
-    Some(SettingsRecording { receiver, active })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::logic::Act;
     use crate::util::Pt;
 
-    #[test]
-    fn egui_editor_keeps_key_sequences_without_host_actions() {
-        let cfg = Config::from_text(concat!(
-            "[command.user.demo]\naction = {run:notepad.exe}\n",
-            "[map]\n1 = leader+h > left\n2 = ctrl+q > {command:user.demo}\n",
-        ));
-        let table = editor_table(&cfg);
-        assert!(!table.maps.is_empty());
-        assert!(table.maps.iter().all(|mapping| matches!(&mapping.target,
-            Target::Steps(steps) if steps.iter().all(|step| matches!(step, keys::Step::Key { .. })) )));
-    }
-
     /// 启动器在前台时的界面状态，只对本线程的钩子状态机生效。
-    fn launcher_ui(editor: bool) -> desktop_ui::TestUi {
-        desktop_ui::TestUi { foreground: false, launcher: true, editor }
+    fn launcher_ui() -> desktop_ui::TestUi {
+        desktop_ui::TestUi { foreground: false, launcher: true }
     }
 
     #[test]
@@ -1661,7 +1469,7 @@ mod tests {
         hook.apply(Arc::new(Config::from_text(
             "[map]\n1 = leader+j > down\n2 = leader+o > end enter\n",
         )));
-        desktop_ui::set_test_ui(Some(launcher_ui(true)));
+        desktop_ui::set_test_ui(Some(launcher_ui()));
         // Leader 按着再按映射键: 两个键都吞掉, 动作排队交给界面线程, 不经过系统输入队列。
         assert!(hook.on_key(vk::SPACE, false));
         assert!(hook.on_key(b'J'.into(), false));
@@ -1669,7 +1477,7 @@ mod tests {
         assert!(hook.on_key(b'O'.into(), false));
         assert!(hook.on_key(b'O'.into(), true));
         assert!(hook.on_key(vk::SPACE, true));
-        let sent: Vec<Vec<u16>> = desktop_ui::test_take_launcher_keys().iter().map(|steps| {
+        let sent: Vec<Vec<u16>> = desktop_ui::test_take_host_keys().iter().map(|steps| {
             steps.iter().map(|step| match step {
                 keys::Step::Key { vk, .. } => *vk,
                 step => panic!("{step:?}"),
@@ -1680,28 +1488,68 @@ mod tests {
     }
 
     #[test]
-    fn launcher_without_editor_mode_passes_every_key_through() {
+    fn settings_receive_mapped_keys_even_after_switching_from_the_launcher() {
         let shared = Shared::new(std::time::Duration::from_millis(500));
         let (tx, rx) = mpsc::channel();
         let mut hook = HookState::new(shared, tx);
         hook.apply(Arc::new(Config::from_text("[map]\n1 = leader+j > down\n")));
-        // 启动器在前台但输入框不让 Leader 用 (面板占着宿主): 原键照常放行,
-        // 也不走普通的 Leader 映射, 否则面板里的空格会被吞掉。
-        desktop_ui::set_test_ui(Some(launcher_ui(false)));
-        assert!(!hook.on_key(vk::SPACE, false));
-        assert!(!hook.on_key(b'J'.into(), false));
-        assert!(rx.try_recv().is_err());
-        assert!(!hook.on_key(b'J'.into(), true));
-        assert!(!hook.on_key(vk::SPACE, true));
 
-        // 输入框接管后 Leader 生效; 中途面板打开时剩下的按键还给面板, 按着的 Leader 由钩子收尾。
-        desktop_ui::set_test_ui(Some(launcher_ui(true)));
+        desktop_ui::set_test_ui(Some(launcher_ui()));
         assert!(hook.on_key(vk::SPACE, false));
-        assert!(hook.launcher_remap);
-        desktop_ui::set_test_ui(Some(launcher_ui(false)));
-        assert!(!hook.on_key(b'J'.into(), false));
-        assert!(desktop_ui::test_take_launcher_keys().is_empty());
+        // 由启动器切到设置窗口不重置仍在物理按住的 Leader。
+        desktop_ui::set_test_ui(Some(desktop_ui::TestUi { foreground: true, launcher: false }));
+        assert!(hook.on_key(b'J'.into(), false));
+        assert!(hook.on_key(b'J'.into(), true));
         assert!(hook.on_key(vk::SPACE, true));
+        assert_eq!(desktop_ui::test_take_host_keys(), [vec![keys::Step::Key { mods: 0, vk: vk::DOWN as u16 }]]);
+        assert!(!hook.on_key(b'Z'.into(), false));
+        assert!(!hook.on_key(b'Z'.into(), true));
+        assert!(rx.try_recv().is_err());
+        desktop_ui::set_test_ui(None);
+    }
+
+    #[test]
+    fn space_repeat_keeps_the_leader_in_the_launcher() {
+        let shared = Shared::new(std::time::Duration::from_millis(500));
+        let (tx, rx) = mpsc::channel();
+        let mut hook = HookState::new(shared, tx);
+        hook.apply(Arc::new(Config::from_text("[map]\n1 = leader+j > down\n")));
+        desktop_ui::set_test_ui(Some(launcher_ui()));
+        assert!(hook.on_key(vk::SPACE, false));
+        for _ in 0..3 {
+            assert!(hook.on_key(vk::SPACE, false));
+        }
+        assert!(hook.on_key(b'J'.into(), false));
+        assert!(hook.on_key(b'J'.into(), true));
+        assert!(hook.on_key(vk::SPACE, true));
+        assert_eq!(desktop_ui::test_take_host_keys(), [vec![keys::Step::Key { mods: 0, vk: vk::DOWN as u16 }]]);
+        assert!(rx.try_recv().is_err());
+        desktop_ui::set_test_ui(None);
+    }
+
+    #[test]
+    fn global_binding_runs_before_settings_and_screen_modes() {
+        let shared = Shared::new(std::time::Duration::from_millis(500));
+        let (tx, rx) = mpsc::channel();
+        let mut hook = HookState::new(shared, tx);
+        hook.apply(Arc::new(Config::from_text("[map]\n1 = ctrl+alt+x > f11\n2 = g > f10\n")));
+        desktop_ui::set_test_ui(Some(desktop_ui::TestUi { foreground: true, launcher: false }));
+        assert!(!hook.on_key(vk::LCONTROL, false));
+        assert!(!hook.on_key(vk::LMENU, false));
+        assert!(hook.on_key(b'X'.into(), false));
+        assert!(hook.on_key(b'X'.into(), true));
+        assert!(!hook.on_key(vk::LMENU, true));
+        assert!(!hook.on_key(vk::LCONTROL, true));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Act(Action::Seq(steps)))
+            if steps == [keys::Step::Key { mods: 0, vk: 0x7a }]));
+
+        desktop_ui::set_test_ui(Some(desktop_ui::TestUi { foreground: false, launcher: false }));
+        hook.mode = Some(Mode::Hints(button_picker(Rect::wh(100, 100, 80, 24))));
+        assert!(hook.on_key(b'G'.into(), false));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Act(Action::Seq(steps)))
+            if steps == [keys::Step::Key { mods: 0, vk: 0x79 }]));
+        assert!(matches!(hook.mode, Some(Mode::Hints(_))));
+        assert!(hook.on_key(b'G'.into(), true));
         desktop_ui::set_test_ui(None);
     }
 
@@ -1930,145 +1778,6 @@ mod tests {
         }], String::new());
         picker
     }
-
-    /// 构建带录制草稿的钩子状态, 测试时不装全局钩子也不发送真实输入.
-    fn recorder(chord: bool, leader: Option<u16>) -> HookState {
-        let shared = Shared::new(std::time::Duration::from_millis(500));
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let mut hook = HookState::new(shared, tx);
-        hook.rec = Some(Rec { chord, leader, candidate: None });
-        hook
-    }
-
-    #[test]
-    fn egui_recording_delivers_physical_shortcut_and_owns_its_release() {
-        let mut hook = recorder(true, None);
-        let (reply, receiver) = mpsc::channel();
-        hook.settings_recording = Some(RecordingRequest {
-            chord: true,
-            leader: None,
-            reply,
-            active: Arc::new(AtomicBool::new(true)),
-        });
-        assert!(hook.on_key(vk::RCONTROL, false));
-        assert!(hook.on_key(b'B' as usize, false));
-        assert_eq!(receiver.try_recv().unwrap(), Some((b'B' as u16, keys::trigger_mod(vk::RCONTROL as u16))));
-        assert!(hook.on_key(b'B' as usize, true));
-        assert!(hook.on_key(vk::RCONTROL, true));
-        assert!(hook.rec.is_none());
-    }
-
-    #[test]
-    fn dropping_egui_recording_releases_the_next_unowned_key() {
-        let mut hook = recorder(true, None);
-        let (reply, receiver) = mpsc::channel();
-        let active = Arc::new(AtomicBool::new(true));
-        hook.settings_recording = Some(RecordingRequest { chord: true, leader: None, reply, active: active.clone() });
-        assert!(hook.on_key(vk::RCONTROL, false));
-        drop(SettingsRecording { receiver, active });
-        assert!(!hook.on_key(b'B' as usize, false));
-        assert!(hook.on_key(vk::RCONTROL, true));
-        assert!(hook.rec.is_none());
-    }
-
-    #[test]
-    fn shortcut_recording_captures_escape_with_its_held_modifier() {
-        let mut hook = recorder(true, Some(vk::SPACE as u16));
-        assert!(hook.dispatch(vk::LCONTROL, false, false));
-        assert!(hook.dispatch(vk::LCONTROL, false, true));
-        assert_eq!(hook.record_press(vk::ESC), Some((vk::ESC, keys::trigger_mod(vk::LCONTROL as u16))));
-        assert!(hook.rec.is_none());
-        for code in [vk::ESC, vk::LCONTROL] {
-            assert!(hook.dispatch(code, false, true));
-            assert!(hook.dispatch(code, true, false));
-            assert!(hook.rec_held[code] == RecKey::Free);
-        }
-    }
-
-    #[test]
-    fn cancelled_recording_keeps_owned_keys_until_they_are_released() {
-        let mut hook = recorder(true, Some(vk::SPACE as u16));
-        let rec = hook.rec;
-        assert!(hook.dispatch(vk::LCONTROL, false, false));
-        hook.finish_recording();
-
-        hook.rec = rec;
-        assert!(hook.dispatch(vk::LCONTROL, false, true));
-        assert_eq!(hook.record_press(vk::ESC), Some((vk::ESC, 0)));
-        assert!(hook.dispatch(vk::LCONTROL, true, false));
-        assert!(hook.rec_held[vk::LCONTROL] == RecKey::Free);
-    }
-
-    #[test]
-    fn escape_still_cancels_single_key_recording() {
-        let mut hook = recorder(false, Some(vk::SPACE as u16));
-        assert_eq!(hook.record_press(vk::ESC), Some((usize::MAX, 0)));
-        assert!(hook.rec.is_none());
-        assert!(hook.dispatch(vk::ESC, false, true));
-        assert!(hook.dispatch(vk::ESC, true, false));
-        assert!(hook.rec_held[vk::ESC] == RecKey::Free);
-    }
-
-    #[test]
-    fn recording_leader_as_main_key_preserves_a_released_prefix() {
-        let mut hook = recorder(true, Some(vk::SPACE as u16));
-        assert_eq!(hook.record_press(vk::LMENU), None);
-        assert_eq!(hook.record_press(vk::SPACE), None);
-        assert_eq!(hook.record_release(vk::LMENU), None);
-        assert_eq!(hook.record_release(vk::SPACE), Some((vk::SPACE, keys::trigger_mod(vk::LMENU as u16))));
-        assert!(hook.rec.is_none());
-    }
-
-    #[test]
-    fn recording_a_modifier_as_main_key_keeps_the_held_leader() {
-        let mut hook = recorder(true, Some(vk::SPACE as u16));
-        assert_eq!(hook.record_press(vk::SPACE), None);
-        assert_eq!(hook.record_press(vk::LCONTROL), None);
-        assert_eq!(hook.record_release(vk::LCONTROL), Some((vk::LCONTROL, keys::REC_LEADER)));
-        assert!(hook.dispatch(vk::SPACE, true, false));
-        assert!(hook.rec_held[vk::SPACE] == RecKey::Free);
-    }
-
-    #[test]
-    fn recording_uses_draft_leader_and_ignores_its_solo_tap() {
-        let mut hook = recorder(true, Some(vk::LSHIFT as u16));
-        assert_eq!(hook.record_press(vk::LSHIFT), None);
-        assert_eq!(hook.record_release(vk::LSHIFT), None);
-        assert!(hook.rec.is_some());
-        assert_eq!(hook.record_press(vk::LSHIFT), None);
-        assert_eq!(hook.record_press(vk::ESC), Some((vk::ESC, keys::REC_LEADER)));
-
-        let mut disabled = recorder(true, None);
-        assert_eq!(disabled.record_press(vk::SPACE), Some((vk::SPACE, 0)));
-    }
-
-    #[test]
-    fn recording_treats_escape_as_a_prefix_when_it_is_the_draft_leader() {
-        let mut hook = recorder(true, Some(vk::ESC as u16));
-        assert_eq!(hook.record_press(vk::ESC), None);
-        assert_eq!(hook.record_release(vk::ESC), None);
-        assert_eq!(hook.record_press(vk::ESC), None);
-        assert_eq!(hook.record_press('A' as usize), Some(('A' as usize, keys::REC_LEADER)));
-    }
-
-    #[test]
-    fn recording_accepts_a_standalone_modifier_shortcut() {
-        let mut hook = recorder(true, Some(vk::SPACE as u16));
-        assert_eq!(hook.record_press(vk::LCONTROL), None);
-        assert_eq!(hook.record_release(vk::LCONTROL), Some((vk::LCONTROL, 0)));
-    }
-
-    #[test]
-    fn recording_a_regular_main_key_uses_only_prefixes_still_held() {
-        let mut hook = recorder(true, None);
-        assert_eq!(hook.record_press(vk::LMENU), None);
-        assert_eq!(hook.record_press(vk::LSHIFT), None);
-        assert_eq!(hook.record_release(vk::LMENU), None);
-        assert_eq!(hook.record_press(vk::ESC), Some((vk::ESC, keys::trigger_mod(vk::LSHIFT as u16))));
-        assert!(hook.dispatch(vk::LSHIFT, true, false));
-        assert!(hook.rec.is_none());
-    }
-
 
     #[test]
     fn shortcuts_route_left_win_and_the_right_win_move_key_separately() {

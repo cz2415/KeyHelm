@@ -7,12 +7,13 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use crate::app::Shared;
 use crate::keys::{self, Mouse, Step};
 use crate::logic::Act;
 use crate::plugins::mouse as mouse_plugin;
 use crate::run::Invocation;
-use crate::util::{cursor_pos, virtual_screen, Pt};
+use crate::util::{cursor_pos, virtual_screen, Hw, Pt};
 
 /// 写进 dwExtraInfo 的KeyHelm 标记. 低级钩子看到它就知道是自己注入的, 原样放行.
 pub const MAGIC: usize = 0x4B48_4C4D;
@@ -158,6 +159,8 @@ pub enum Action {
 
 pub enum Cmd {
     Act(Action),
+    /// 应用专用映射只可发给触发时的前台窗，出队时再核对一次。
+    WindowSeq(Hw, Vec<Step>),
     /// 补发原键。放行型外部命令在抬起事件提交后启动。
     Replay(KeyBatch, Option<Invocation>),
     /// 键盘鼠标插件提交给输入线程的动作。
@@ -460,6 +463,11 @@ pub fn spawn_loop(rx: Receiver<Cmd>, shared: Arc<Shared>) -> JoinHandle<()> {
                 };
                 match command {
                     Cmd::Act(action) => run(action, &shared.keyboard),
+                    Cmd::WindowSeq(window, steps) => {
+                        if unsafe { GetForegroundWindow() } == window.get() {
+                            run(Action::Seq(steps), &shared.keyboard);
+                        }
+                    }
                     Cmd::Replay(batch, after) => {
                         shared.keyboard.deliver(batch, send);
                         if let Some(invocation) = after {

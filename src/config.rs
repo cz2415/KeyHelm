@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use crate::commands::{self, UserCommand};
 use crate::keys;
 use crate::plugins::{PluginSettings, OFFICIAL};
-use crate::plugins::remap::Table;
+use crate::plugins::remap::{ApplicationScope, Table};
 
 const FILE: &str = "KeyHelm.ini";
 
@@ -20,6 +20,15 @@ struct CommandSection<'a> {
     action: Option<&'a str>,
     aliases: Option<&'a str>,
     name: Option<&'a str>,
+}
+
+/// 指定软件规则的各字段可按任意顺序保存，读完整段后再校验。
+#[derive(Default)]
+struct ScopedMapSection<'a> {
+    exe: &'a str,
+    class: &'a str,
+    trigger: Option<&'a str>,
+    action: Option<&'a str>,
 }
 
 /// 设置窗口和启动器的界面主题.
@@ -91,6 +100,8 @@ pub struct Config {
     pub tile: [u8; 3],
     /// 快捷键映射的原文: (触发, 动作).
     pub maps: Vec<(String, String)>,
+    /// 只适用于匹配窗口的映射原文：（软件范围、触发、动作）。
+    pub scoped_maps: Vec<(ApplicationScope, String, String)>,
     /// 解析好的映射.
     pub table: Arc<Table>,
     /// 解析不了的映射和原因.
@@ -157,6 +168,7 @@ impl Default for Config {
             ink: [242, 242, 246, 255],
             tile: [46, 92, 190],
             maps: Config::default_maps(),
+            scoped_maps: Vec::new(),
             table: Arc::default(),
             errors: Vec::new(),
         }
@@ -193,12 +205,13 @@ impl Config {
             || self.leader != next.leader
             || self.leader_wait != next.leader_wait
             || self.maps != next.maps
+            || self.scoped_maps != next.scoped_maps
     }
 
     /// 把映射解析好, 解析不了的记到 `errors` 里 (原因用界面语言写).
     pub fn finish(mut self) -> Config {
         self.migrate_command_bindings();
-        let (mut table, mut errors) = Table::build(&self.maps, self.leader, self.is_en());
+        let (mut table, mut errors) = Table::build_scoped(&self.maps, &self.scoped_maps, self.leader, self.is_en());
         // 停用的模式绑定留在配置中，在键盘匹配开始前从运行表移除。
         table.maps.retain(|map| self.mapping_available(map));
         if let Some(launcher) = self.launcher {
@@ -217,11 +230,15 @@ impl Config {
     /// 旧运行、插件和单独模式动作换成稳定 ID；原触发键及参数完整保留。
     fn migrate_command_bindings(&mut self) {
         let en = self.is_en();
-        let mut reserved: BTreeSet<_> = self.maps.iter().filter_map(|(_, action)| {
+        let actions = self.maps.iter().map(|(_, action)| action)
+            .chain(self.scoped_maps.iter().map(|(_, _, action)| action));
+        let mut reserved: BTreeSet<_> = actions.filter_map(|action| {
             commands::parse_binding(action).map(str::to_owned)
         }).collect();
         let mut next = 1;
-        for (_, action) in &mut self.maps {
+        let actions = self.maps.iter_mut().map(|(_, action)| action)
+            .chain(self.scoped_maps.iter_mut().map(|(_, _, action)| action));
+        for action in actions {
             if let Ok(Some(run)) = keys::parse_run(action, en) {
                 let id = loop {
                     let id = format!("user.migrated-{next}");
@@ -283,7 +300,9 @@ impl Config {
             self.user_commands.remove(previous);
             self.command_aliases.remove(previous);
             let binding = format!("{{command:{id}}}");
-            for (_, action) in &mut self.maps {
+            let actions = self.maps.iter_mut().map(|(_, action)| action)
+                .chain(self.scoped_maps.iter_mut().map(|(_, _, action)| action));
+            for action in actions {
                 if commands::parse_binding(action) == Some(previous) {
                     action.clone_from(&binding);
                 }
@@ -318,7 +337,9 @@ impl Config {
         if !self.user_commands.contains_key(id) {
             return Err(keys::tr(self.is_en(), "用户命令不存在。", "The user command does not exist.").into());
         }
-        if self.maps.iter().any(|(_, action)| commands::parse_binding(action) == Some(id)) {
+        if self.maps.iter().map(|(_, action)| action)
+            .chain(self.scoped_maps.iter().map(|(_, _, action)| action))
+            .any(|action| commands::parse_binding(action) == Some(id)) {
             return Err(keys::tr(self.is_en(), "此命令仍被快捷键使用，请先移除对应绑定。",
                 "This command is bound to a shortcut. Remove the shortcut binding first.").into());
         }
@@ -375,6 +396,7 @@ impl Config {
     pub fn from_text(text: &str) -> Config {
         let mut c = Config::default();
         let mut maps: Vec<(usize, (String, String))> = Vec::new();
+        let mut scoped_sections: BTreeMap<usize, ScopedMapSection<'_>> = BTreeMap::new();
         let mut command_sections: BTreeMap<String, CommandSection<'_>> = BTreeMap::new();
         let mut section = String::new();
         for line in text.lines() {
@@ -497,6 +519,17 @@ impl Config {
                         maps.push((n, (trig.trim().to_string(), act.trim().to_string())));
                     }
                 }
+                (section, "exe" | "class" | "trigger" | "action") if section.starts_with("map.app.") => {
+                    if let Ok(index) = section[8..].parse::<usize>() {
+                        let fields = scoped_sections.entry(index).or_default();
+                        match k.as_str() {
+                            "exe" => fields.exe = v,
+                            "class" => fields.class = v,
+                            "trigger" => fields.trigger = Some(v),
+                            _ => fields.action = Some(v),
+                        }
+                    }
+                }
                 (section, "kind" | "action" | "aliases" | "name") if section.starts_with("command.") => {
                     let id = &section[8..];
                     if commands::valid_id(id) {
@@ -522,6 +555,16 @@ impl Config {
         }
         maps.sort_by_key(|(n, _)| *n);
         c.maps = maps.into_iter().map(|(_, m)| m).collect();
+        let mut scoped_errors = Vec::new();
+        for (index, fields) in scoped_sections {
+            let scope = ApplicationScope::new(fields.exe, fields.class, c.is_en());
+            match (scope, fields.trigger, fields.action) {
+                (Ok(scope), Some(trigger), Some(action)) => c.scoped_maps.push((scope, trigger.into(), action.into())),
+                (Err(error), _, _) => scoped_errors.push(format!("[map.app.{index}] {error}")),
+                _ => scoped_errors.push(format!("[map.app.{index}] {}", keys::tr(c.is_en(),
+                    "缺少触发组合或动作。", "Missing the trigger or action."))),
+            }
+        }
         for (id, fields) in command_sections {
             let aliases = fields.aliases.and_then(|value| {
                 // 占位程序名让别名列表沿用参数解析和转义规则。
@@ -537,7 +580,9 @@ impl Config {
                 }
             }
         }
-        c.finish()
+        let mut config = c.finish();
+        config.errors.extend(scoped_errors);
+        config
     }
 
     pub fn is_en(&self) -> bool {
@@ -651,6 +696,16 @@ impl Config {
         for (n, (trig, act)) in self.maps.iter().enumerate() {
             s.push_str(&format!("{} = {} > {}\n", n + 1, trig, act));
         }
+        for (n, (scope, trigger, action)) in self.scoped_maps.iter().enumerate() {
+            s.push_str(&format!("\n[map.app.{}]\n", n + 1));
+            if !scope.exe().is_empty() {
+                s.push_str(&format!("exe = {}\n", scope.exe()));
+            }
+            if !scope.class().is_empty() {
+                s.push_str(&format!("class = {}\n", scope.class()));
+            }
+            s.push_str(&format!("trigger = {trigger}\naction = {action}\n"));
+        }
         s
     }
 
@@ -745,6 +800,49 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    #[test]
+    fn scoped_maps_round_trip_without_changing_global_maps() {
+        let cfg = Config::from_text(concat!(
+            "[map]\n1 = ctrl+j > left\n",
+            "[map.app.8]\naction = right\nexe = C:/Tools/My Editor.exe\n",
+            "class = Editor Widget [文档]\ntrigger = ctrl+j\n",
+            "[map.app.3]\nclass = CabinetWClass\ntrigger = ctrl+j\naction = down\n",
+        ));
+        assert!(cfg.errors.is_empty(), "{:?}", cfg.errors);
+        assert_eq!(cfg.maps, [("ctrl+j".into(), "left".into())]);
+        assert_eq!(cfg.scoped_maps.len(), 2);
+        assert_eq!(cfg.scoped_maps[0].0.class(), "CabinetWClass");
+        assert_eq!(cfg.scoped_maps[1].0.exe(), r"C:\Tools\My Editor.exe");
+        let reloaded = Config::from_text(&cfg.to_text());
+        assert_eq!(reloaded.maps, cfg.maps);
+        assert_eq!(reloaded.scoped_maps, cfg.scoped_maps);
+        assert_eq!(reloaded.table, cfg.table);
+    }
+
+    #[test]
+    fn scoped_maps_without_an_application_or_class_never_become_global() {
+        let cfg = Config::from_text("[map.app.1]\ntrigger = ctrl+j\naction = right\n");
+        assert!(cfg.maps.is_empty());
+        assert!(cfg.scoped_maps.is_empty());
+        assert!(cfg.table.maps.is_empty());
+        assert_eq!(cfg.errors.len(), 1);
+        assert!(cfg.errors[0].contains("[map.app.1]"));
+    }
+
+    #[test]
+    fn scoped_command_references_follow_renames_and_block_removal() {
+        let mut cfg = Config::from_text(concat!(
+            "[command.user.notes]\naction = {run:notepad.exe}\n",
+            "[map.app.1]\nexe = Explorer.exe\ntrigger = ctrl+j\naction = {command:user.notes}\n",
+        ));
+        assert!(cfg.remove_user_command("user.notes").is_err());
+        let notes = cfg.user_command("user.notes").unwrap().clone();
+        cfg.save_user_command(Some("user.notes"), "user.editor", notes, Vec::new()).unwrap();
+        assert_eq!(cfg.scoped_maps[0].2, "{command:user.editor}");
+        let saved = Config::from_text(&cfg.to_text());
+        assert_eq!(saved.scoped_maps[0].2, "{command:user.editor}");
+    }
 
     /// 在临时目录验证配置写入，测试结束后清理文件。
     struct TestDir(PathBuf);

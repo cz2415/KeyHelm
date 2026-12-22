@@ -1,15 +1,13 @@
 //! KeyHelm 的 egui 设置。普通表单先编辑草稿，插件启停和插件字段独立保存。
 
 use std::path::PathBuf;
-use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
 
 use egui::{
     ComboBox, DragValue, Frame, Key, Margin, Modifiers, RichText, ScrollArea, TextEdit, Ui,
 };
+use windows::Win32::Foundation::HWND;
 
 use crate::config::{self, Config, Theme};
-use crate::hook::{self, SettingsRecording};
 use crate::keys::{self, tr};
 use crate::plugins::remap;
 
@@ -21,6 +19,8 @@ mod look;
 mod plugins;
 #[path = "settings_egui/preview.rs"]
 mod preview;
+#[path = "settings_egui/recording.rs"]
+pub(crate) mod recording;
 #[path = "settings_egui/shortcuts.rs"]
 mod shortcuts;
 
@@ -148,7 +148,8 @@ pub(crate) struct SettingsUi {
     commands: commands::Editor,
     shortcuts: shortcuts::Editor,
     plugins: plugins::Editor,
-    recording: Option<(RecordTarget, SettingsRecording)>,
+    recording: Option<(RecordTarget, recording::Recording)>,
+    recording_window: HWND,
     error: String,
     close_requested: bool,
     caption_theme: Option<Theme>,
@@ -166,6 +167,7 @@ impl SettingsUi {
             shortcuts: shortcuts::Editor::default(),
             plugins: plugins::Editor::default(),
             recording: None,
+            recording_window: HWND::default(),
             error: String::new(),
             close_requested: false,
             caption_theme: None,
@@ -198,9 +200,14 @@ impl SettingsUi {
         std::mem::take(&mut self.close_requested)
     }
 
-    /// 一次刷新中异步轮询录制和插件操作，返回配置是否已写入磁盘。
+    /// 将录制绑定到设置本身的原生窗口。
+    pub(crate) fn set_recording_window(&mut self, hwnd: HWND) {
+        self.recording_window = hwnd;
+    }
+
+    /// 一次刷新中读取录制和插件操作，返回配置是否已写入磁盘。
     pub(crate) fn ui(&mut self, ui: &mut Ui) -> bool {
-        self.poll_recording(ui);
+        self.poll_recording();
         let shortcuts = ui.input_mut(|input| {
             let save = input.consume_key(Modifiers::CTRL, Key::S);
             let new = input.consume_key(Modifiers::CTRL, Key::N);
@@ -258,9 +265,6 @@ impl SettingsUi {
             })
             .inner;
         self.sync_caption(ui.ctx());
-        if self.recording.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(25));
-        }
         changed
     }
 
@@ -355,7 +359,9 @@ impl SettingsUi {
                     .as_ref()
                     .is_some_and(|(target, _)| *target == RecordTarget::Shortcut);
                 match self.shortcuts.ui(ui, &mut self.draft, leader, recording) {
-                    shortcuts::Recording::Toggle => self.record(RecordTarget::Shortcut, leader),
+                    shortcuts::Recording::Toggle => self.record(
+                        RecordTarget::Shortcut, leader, ui.ctx(),
+                    ),
                     shortcuts::Recording::Cancel => self.recording = None,
                     shortcuts::Recording::Keep => {}
                 }
@@ -475,11 +481,13 @@ impl SettingsUi {
         }
         // 后续校验或磁盘写入失败后仍须保留已提交到草稿的快捷键。
         self.draft.maps.clone_from(&cfg.maps);
+        self.draft.scoped_maps.clone_from(&cfg.scoped_maps);
         if cfg.launcher.is_some_and(|launcher| {
-            cfg.maps.iter().any(|(trigger, _)| {
-                keys::parse_chord(remap::split_pass(trigger).0, cfg.leader, cfg.is_en())
-                    .is_ok_and(|chord| remap::launcher_conflicts(launcher, chord, cfg.leader))
-            })
+            cfg.maps.iter().map(|(trigger, _)| trigger)
+                .chain(cfg.scoped_maps.iter().map(|(_, trigger, _)| trigger)).any(|trigger| {
+                    keys::parse_chord(remap::split_pass(trigger).0, cfg.leader, cfg.is_en())
+                        .is_ok_and(|chord| remap::launcher_conflicts(launcher, chord, cfg.leader))
+                })
         }) {
             self.page = Page::General;
             self.error = tr(
@@ -611,13 +619,14 @@ impl SettingsUi {
             start = ui.button(record_label(recording, en)).clicked();
         });
         if start {
-            self.record(target, None);
+            self.record(target, None, ui.ctx());
         }
         ui.end_row();
     }
 
-    /// 录制请求交给低级钩子，保留 egui 键盘事件不携带的物理侧修饰键信息。
-    fn record(&mut self, target: RecordTarget, leader: Option<u16>) {
+    /// 同步开启录制会话，原生消息保留 egui 键盘事件不携带的左右修饰键信息。
+    fn record(&mut self, target: RecordTarget, leader: Option<u16>, ctx: &egui::Context) {
+        self.error.clear();
         if self
             .recording
             .take()
@@ -626,7 +635,7 @@ impl SettingsUi {
             return;
         }
         let chord = matches!(target, RecordTarget::Launcher | RecordTarget::Shortcut);
-        if let Some(recording) = hook::request_settings_recording(chord, leader) {
+        if let Some(recording) = recording::Recording::start(self.recording_window, ctx, chord, leader) {
             self.recording = Some((target, recording));
         } else {
             self.error = tr(
@@ -638,23 +647,29 @@ impl SettingsUi {
         }
     }
 
-    /// 吞掉设置会话已经取消的录制结果，不会写入另一个字段。
-    fn poll_recording(&mut self, ui: &Ui) {
+    /// 回填当前录制字段，取消或失焦时释放同一窗口的会话。
+    fn poll_recording(&mut self) {
         let Some((target, recording)) = &self.recording else {
             return;
         };
-        if ui.input(|input| input.viewport().focused == Some(false)) {
-            self.recording = None;
+        let target = *target;
+        let outcome = recording.outcome();
+        if outcome == recording::Outcome::Pending {
             return;
         }
-        let target = *target;
-        let result = match recording.try_result() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => None,
-        };
         self.recording = None;
-        let Some((key, mods)) = result else { return };
+        let (key, mods) = match outcome {
+            recording::Outcome::Captured(key, mods) => (key, mods),
+            recording::Outcome::LostFocus => {
+                self.error = tr(self.draft.is_en(), "设置窗口失去焦点，录制已取消。", "Recording cancelled when Settings lost focus.").into();
+                return;
+            }
+            recording::Outcome::TimedOut => {
+                self.error = tr(self.draft.is_en(), "录制超时，未收到完整的组合键。", "Recording timed out before a complete shortcut was received.").into();
+                return;
+            }
+            recording::Outcome::Pending | recording::Outcome::Cancelled => return,
+        };
         match target {
             RecordTarget::Launcher => self.key_fields.launcher = recorded_chord(key, mods, None),
             RecordTarget::Shortcut => {

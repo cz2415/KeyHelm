@@ -24,18 +24,24 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::app::Shared;
 use crate::config::{Config, Theme};
-use crate::keys::tr;
+use crate::keys::{self, tr};
 use crate::launcher::{Action, Launcher};
 use crate::plugin_panel::{Panel, PanelOutcome};
 use crate::settings_egui::{app_visuals, SettingsUi};
+use crate::util::Hw;
+
+#[path = "desktop_ui/clipboard.rs"]
+mod clipboard;
 
 static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
 static LAUNCHER_OPEN: AtomicBool = AtomicBool::new(false);
-static TOOLS_FOCUSED: AtomicBool = AtomicBool::new(false);
-static EDITOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ROOT_HWND: AtomicIsize = AtomicIsize::new(0);
-/// 钩子在启动器输入框里匹配到的按键序列，等界面线程下一帧当作按键处理。
-static LAUNCHER_KEYS: Mutex<Vec<Vec<crate::keys::Step>>> = Mutex::new(Vec::new());
+static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
+static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+static MAPPED_KEYS: Mutex<PendingMappedKeys> = Mutex::new(PendingMappedKeys {
+    window: None,
+    sequences: Vec::new(),
+});
 const FOCUS_RETRY: Duration = Duration::from_millis(25);
 /// 根窗口默认宽度（逻辑像素）。高度始终贴合内容，宽度在用户拖过左右边缘后由用户决定。
 const ROOT_WIDTH: f32 = 530.0;
@@ -105,7 +111,10 @@ impl Connection {
                             .with_taskbar(false)
                             .with_always_on_top(),
                         event_loop_builder: Some(Box::new(|event_loop| {
-                            event_loop.with_any_thread(true);
+                            event_loop.with_any_thread(true).with_msg_hook(|message| {
+                                // winit 提供本线程当前处理的 Win32 MSG。
+                                unsafe { crate::settings_egui::recording::window_message(message) }
+                            });
                         })),
                         renderer: eframe::Renderer::Glow,
                         run_and_return: true,
@@ -141,9 +150,10 @@ impl Connection {
                         }),
                     );
                     LAUNCHER_OPEN.store(false, Relaxed);
-                    TOOLS_FOCUSED.store(false, Relaxed);
-                    EDITOR_ACTIVE.store(false, Relaxed);
                     ROOT_HWND.store(0, Relaxed);
+                    SETTINGS_HWND.store(0, Relaxed);
+                    PANEL_HWND.store(0, Relaxed);
+                    *MAPPED_KEYS.lock().unwrap() = PendingMappedKeys::default();
                     ui_context.lock().unwrap().take();
                     if let Err(error) = result {
                         let message = format!(
@@ -237,18 +247,95 @@ pub(crate) fn show_plugin(shared: Arc<Shared>, id: String, foreground: isize) {
     post(Some(shared), Request::Plugin(cfg, id, foreground));
 }
 
-/// 钩子在启动器输入框里匹配到快捷键。动作交给界面线程直接当按键处理，不回系统输入队列：
-/// 那样会先被输入法拿去选词，还要再看一次前台窗口。
-pub(crate) fn launcher_keys(steps: Vec<crate::keys::Step>) {
-    LAUNCHER_KEYS.lock().unwrap().push(steps);
-    let connection = CONNECTION.lock().unwrap();
-    if let Some(ctx) = connection.as_ref().and_then(|active| active.context.lock().unwrap().clone()) {
-        ctx.request_repaint_of(ViewportId::ROOT);
+/// 待投递的序列只属于匹配时的窗口，其他视口绘制时不得取走。
+#[derive(Default)]
+struct PendingMappedKeys {
+    window: Option<Hw>,
+    sequences: Vec<Vec<keys::Step>>,
+}
+
+impl PendingMappedKeys {
+    fn push(&mut self, window: Hw, steps: &[keys::Step]) {
+        if self.window != Some(window) {
+            self.sequences.clear();
+            self.window = Some(window);
+        }
+        self.sequences.push(steps.to_vec());
+    }
+
+    fn discard(&mut self, window: Hw) {
+        if self.window == Some(window) {
+            self.window = None;
+            self.sequences.clear();
+        }
+    }
+
+    fn take(&mut self, window: Hw, foreground: Hw) -> Vec<Vec<keys::Step>> {
+        if self.window != Some(window) {
+            return Vec::new();
+        }
+        self.window = None;
+        if window != foreground {
+            self.sequences.clear();
+        }
+        std::mem::take(&mut self.sequences)
     }
 }
 
-fn take_launcher_keys() -> Vec<Vec<crate::keys::Step>> {
-    std::mem::take(&mut *LAUNCHER_KEYS.lock().unwrap())
+/// 宿主输入框直接接收可编辑的键序列，系统键和鼠标动作继续走 Windows 输入。
+pub(crate) fn try_host_keys(window: Hw, steps: &[keys::Step]) -> bool {
+    use crate::keys::{Step, ALT, CTRL, WIN};
+    if !steps.iter().all(|step| matches!(step,
+        Step::Key { mods, vk } if mods & (ALT | WIN) == 0 && !(*vk == 0x20 && mods & CTRL != 0)
+            && egui_key(*vk).is_some()
+    )) {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(state) = test_ui() {
+        let host = state.launcher || state.foreground;
+        if host {
+            TEST_MAPPED_KEYS.with(|keys| keys.borrow_mut().push(steps.to_vec()));
+        }
+        return host;
+    }
+    if window.0 == 0 || unsafe { GetForegroundWindow() } != window.get() {
+        return false;
+    }
+    let root = LAUNCHER_OPEN.load(Relaxed) && ROOT_HWND.load(Relaxed) == window.0;
+    if !root && SETTINGS_HWND.load(Relaxed) != window.0 && PANEL_HWND.load(Relaxed) != window.0 {
+        return false;
+    }
+    let ctx = CONNECTION.lock().unwrap().as_ref()
+        .and_then(|active| active.context.lock().unwrap().clone());
+    let Some(ctx) = ctx else { return false };
+    MAPPED_KEYS.lock().unwrap().push(window, steps);
+    // 设置和分离面板由根视口画出，从根视口唤醒能够处理没有原生键盘事件的映射。
+    ctx.request_repaint_of(ViewportId::ROOT);
+    true
+}
+
+/// 取当前窗口的序列，并在窗口仍是前台时转换为 egui 事件。
+fn append_mapped_keys(hwnd: isize, events: &mut Vec<egui::Event>, pressed: &mut Vec<Key>) {
+    let sequences = {
+        let mut pending = MAPPED_KEYS.lock().unwrap();
+        if pending.window != Some(Hw(hwnd)) {
+            return;
+        }
+        pending.take(Hw(hwnd), Hw(unsafe { GetForegroundWindow() }.0 as isize))
+    };
+    for steps in sequences {
+        mapped_events(&steps, events, pressed, clipboard::paste_text);
+    }
+}
+
+/// eframe 的 raw_input_hook 覆盖根视口；即刻创建的子视口在绘制控件前追加输入。
+fn apply_child_mapped_keys(root: &egui::Ui, hwnd: isize) {
+    let mut events = Vec::new();
+    append_mapped_keys(hwnd, &mut events, &mut Vec::new());
+    if !events.is_empty() {
+        root.input_mut(|input| input.events.extend(events));
+    }
 }
 
 /// 虚拟键到 egui 逻辑键。启动器里用得上的只有编辑键、方向键和普通字符。
@@ -275,7 +362,12 @@ fn egui_key(vk: u16) -> Option<Key> {
 }
 
 /// 把一条映射展开成 egui 的按下、抬起（字符和数字另给一条文字输入），并记下按下的逻辑键。
-fn launcher_events(steps: &[crate::keys::Step], events: &mut Vec<egui::Event>, pressed: &mut Vec<Key>) {
+fn mapped_events(
+    steps: &[keys::Step],
+    events: &mut Vec<egui::Event>,
+    pressed: &mut Vec<Key>,
+    paste_text: impl Fn() -> Option<String>,
+) {
     use crate::keys::{ALT, CTRL, SHIFT};
     for step in steps {
         let crate::keys::Step::Key { mods, vk } = *step else { continue };
@@ -287,8 +379,25 @@ fn launcher_events(steps: &[crate::keys::Step], events: &mut Vec<egui::Event>, p
             mac_cmd: false,
             command: mods & CTRL != 0,
         };
+        // 直送 egui 会绕过 winit 的系统剪贴板快捷键翻译，因此补同一种事件。
+        if (modifiers.command_only() && key == Key::C) || (modifiers.ctrl && key == Key::Insert) {
+            events.push(egui::Event::Copy);
+            continue;
+        }
+        if (modifiers.command_only() && key == Key::X) || (modifiers.shift && key == Key::Delete) {
+            events.push(egui::Event::Cut);
+            continue;
+        }
+        if (modifiers.command_only() && key == Key::V) || (modifiers.shift && key == Key::Insert) {
+            if let Some(text) = paste_text().filter(|text| !text.is_empty()) {
+                events.push(egui::Event::Paste(text));
+            }
+            continue;
+        }
+
         events.push(egui::Event::Key { key, physical_key: None, modifiers, pressed: true, repeat: false });
         let text = match key {
+            Key::Space => Some(' '),
             key if (Key::A..=Key::Z).contains(&key) || (Key::Num0..=Key::Num9).contains(&key) => key.name().chars().next(),
             _ => None,
         };
@@ -319,15 +428,19 @@ pub(crate) fn foreground() -> bool {
     if let Some(state) = test_ui() {
         return state.foreground;
     }
-    TOOLS_FOCUSED.load(Relaxed) && is_root_foreground()
+    if ROOT_HWND.load(Relaxed) == 0 {
+        return false;
+    }
+    // 设置和分离面板也是 KeyHelm 的顶层窗口，直接核对系统前台的进程归属。
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
 }
 
+/// 真机启动器测试等到系统把焦点交给根视口，再模拟组合键。
+#[cfg(test)]
 pub(crate) fn editor_active() -> bool {
-    #[cfg(test)]
-    if let Some(state) = test_ui() {
-        return state.editor;
-    }
-    EDITOR_ACTIVE.load(Relaxed) && is_root_foreground()
+    launcher_open()
 }
 
 fn is_root_foreground() -> bool {
@@ -341,7 +454,6 @@ fn is_root_foreground() -> bool {
 pub(crate) struct TestUi {
     pub foreground: bool,
     pub launcher: bool,
-    pub editor: bool,
 }
 
 #[cfg(test)]
@@ -401,8 +513,15 @@ pub(crate) fn test_input() -> String {
 
 /// 测试里取出钩子排队的启动器按键。
 #[cfg(test)]
-pub(crate) fn test_take_launcher_keys() -> Vec<Vec<crate::keys::Step>> {
-    take_launcher_keys()
+pub(crate) fn test_take_host_keys() -> Vec<Vec<keys::Step>> {
+    TEST_MAPPED_KEYS.with(|keys| std::mem::take(&mut *keys.borrow_mut()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MAPPED_KEYS: std::cell::RefCell<Vec<Vec<keys::Step>>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
 }
 
 /// 真机排除测试：用同一条界面线程唤出启动器（winit 每个进程只允许建一次事件循环），由 `test_close_launcher` 收起。
@@ -476,8 +595,6 @@ struct Desktop {
     root_reveal: bool,
     /// 根视口的目标位置，开始预热时发出。
     position: Option<egui::Pos2>,
-    settings_focused: bool,
-    detached_focused: bool,
     settings_stage: Stage,
     panel_stage: Stage,
     /// 根窗口应有的逻辑尺寸：宽度是默认值或用户拖出来的，高度始终贴合内容。
@@ -513,8 +630,6 @@ impl Desktop {
             root_parked: true,
             root_reveal: false,
             position: None,
-            settings_focused: false,
-            detached_focused: false,
             settings_stage: Stage::New,
             panel_stage: Stage::New,
             root_size: root_inner_size(),
@@ -594,6 +709,7 @@ impl Desktop {
 
     /// 内嵌视图退出时销毁会话。已经分离的窗口仍由用户单独关闭。
     fn close_launcher(&mut self, ctx: &Context, restore: bool) {
+        MAPPED_KEYS.lock().unwrap().discard(Hw(ROOT_HWND.load(Relaxed)));
         if self.panel.as_ref().is_some_and(|panel| !panel.detached) {
             self.panel = None;
         }
@@ -775,7 +891,7 @@ impl Desktop {
             ctx.send_viewport_cmd_to(settings_id(), ViewportCommand::Focus);
         }
         let Some(settings) = &mut self.settings else {
-            self.settings_focused = false;
+            SETTINGS_HWND.store(0, Relaxed);
             return;
         };
         let title = tr(self.cfg.is_en(), "KeyHelm 设置", "KeyHelm Settings");
@@ -793,7 +909,7 @@ impl Desktop {
                 .with_visible(false);
         }
         let mut close = false;
-        self.settings_focused = ctx.show_viewport_immediate(
+        ctx.show_viewport_immediate(
             settings_id(),
             viewport,
             |root, _| {
@@ -801,19 +917,23 @@ impl Desktop {
                 if fresh {
                     fresh = false;
                     created = child_window(title);
+                    if unsafe { GetWindowThreadProcessId(created, None) } == unsafe { GetCurrentThreadId() } {
+                        settings.set_recording_window(created);
+                        SETTINGS_HWND.store(created.0 as isize, Relaxed);
+                    }
                     dwm_flag(created, DWMWA_TRANSITIONS_FORCEDISABLED, true);
                     dwm_flag(created, DWMWA_CLOAK, true);
                 }
                 if root.input(|input| input.viewport().close_requested()) {
                     close = true;
                 }
+                apply_child_mapped_keys(root, SETTINGS_HWND.load(Relaxed));
                 egui::CentralPanel::no_frame().show(root, |ui| {
                     if settings.ui(ui) {
                         crate::hook::request_reload_plugins();
                     }
                 });
                 close |= settings.take_close_request();
-                root.input(|input| input.focused)
             },
         );
         match self.settings_stage {
@@ -830,8 +950,9 @@ impl Desktop {
             _ => {}
         }
         if close {
+            let hwnd = SETTINGS_HWND.swap(0, Relaxed);
+            MAPPED_KEYS.lock().unwrap().discard(Hw(hwnd));
             self.settings = None;
-            self.settings_focused = false;
             self.settings_stage = Stage::New;
             ctx.send_viewport_cmd_to(settings_id(), ViewportCommand::Visible(false));
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
@@ -842,11 +963,11 @@ impl Desktop {
     /// 分离窗口继续使用同一个面板对象，保留输入、选中项和插件会话。
     fn detached_viewport(&mut self, ctx: &Context) {
         let Some(hosted) = &mut self.panel else {
-            self.detached_focused = false;
+            PANEL_HWND.store(0, Relaxed);
             return;
         };
         if !hosted.detached {
-            self.detached_focused = false;
+            PANEL_HWND.store(0, Relaxed);
             return;
         }
         if let Stage::Reveal(hwnd) = self.panel_stage {
@@ -869,13 +990,16 @@ impl Desktop {
                 .with_active(false)
                 .with_visible(false);
         }
-        self.detached_focused = ctx.show_viewport_immediate(
+        ctx.show_viewport_immediate(
             panel_id(),
             viewport,
             |root, _| {
                 if fresh {
                     fresh = false;
                     created = child_window(&title);
+                    if unsafe { GetWindowThreadProcessId(created, None) } == unsafe { GetCurrentThreadId() } {
+                        PANEL_HWND.store(created.0 as isize, Relaxed);
+                    }
                     dwm_flag(created, DWMWA_TRANSITIONS_FORCEDISABLED, true);
                     dwm_flag(created, DWMWA_CLOAK, true);
                 }
@@ -891,25 +1015,27 @@ impl Desktop {
                     transition = PanelAction::Close;
                 }
                 if transition == PanelAction::Keep {
+                    apply_child_mapped_keys(root, PANEL_HWND.load(Relaxed));
                     egui::CentralPanel::default().show(root, |ui| {
                         transition = draw_panel(ui, &mut hosted.panel, true, self.cfg.is_en());
                     });
                 }
-                root.input(|input| input.focused)
             },
         );
         match transition {
             PanelAction::Close => {
+                let hwnd = PANEL_HWND.swap(0, Relaxed);
+                MAPPED_KEYS.lock().unwrap().discard(Hw(hwnd));
                 self.panel = None;
-                self.detached_focused = false;
                 self.panel_stage = Stage::New;
                 ctx.send_viewport_cmd_to(panel_id(), ViewportCommand::Visible(false));
                 ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
             PanelAction::Move => {
+                let hwnd = PANEL_HWND.swap(0, Relaxed);
+                MAPPED_KEYS.lock().unwrap().discard(Hw(hwnd));
                 hosted.detached = false;
-                self.detached_focused = false;
                 self.panel_stage = Stage::New;
                 ctx.send_viewport_cmd_to(panel_id(), ViewportCommand::Visible(false));
                 let previous = self
@@ -1107,31 +1233,20 @@ impl eframe::App for Desktop {
         if self.launcher_pending {
             ctx.request_repaint();
         }
-        TOOLS_FOCUSED.store(
-            focused || self.settings_focused || self.detached_focused,
-            Relaxed,
-        );
-        // 输入框是否可用 Leader 只看系统前台和宿主有没有被面板占着；焦点事件可能晚到或漏掉，不以它为准。
-        EDITOR_ACTIVE.store(
-            self.root_visible
-                && self.panel.as_ref().is_none_or(|panel| panel.detached)
-                && self.launcher.is_some(),
-            Relaxed,
-        );
         self.close_when_idle(&ctx);
         #[cfg(test)]
         self.test_publish();
     }
 
-    /// 钩子匹配到的启动器快捷键在这里变成 egui 的按键事件，同一帧就能被启动器消费。
+    /// 根视口保留在帧输入开始时注入，让启动器能区分映射和原生输入法按键。
     fn raw_input_hook(&mut self, _ctx: &Context, raw_input: &mut egui::RawInput) {
-        self.injected.clear();
-        if raw_input.viewport_id != ViewportId::ROOT || self.launcher.is_none() {
-            let _ = take_launcher_keys();
-            return;
-        }
-        for steps in take_launcher_keys() {
-            launcher_events(&steps, &mut raw_input.events, &mut self.injected);
+        if raw_input.viewport_id == ViewportId::ROOT {
+            self.injected.clear();
+            append_mapped_keys(
+                ROOT_HWND.load(Relaxed),
+                &mut raw_input.events,
+                &mut self.injected,
+            );
         }
     }
 }
@@ -1255,7 +1370,8 @@ fn root_window() -> HWND {
 
 #[cfg(test)]
 mod tests {
-    use super::{ROOT_GRIP, grip_direction, launcher_events};
+    use super::{ROOT_GRIP, PendingMappedKeys, grip_direction, mapped_events};
+    use crate::util::Hw;
     use crate::keys;
     use egui::{Event, Key, Modifiers};
 
@@ -1264,7 +1380,7 @@ mod tests {
         let steps = keys::parse_action("End shift+Home x", false).unwrap();
         let mut events = Vec::new();
         let mut pressed = Vec::new();
-        launcher_events(&steps, &mut events, &mut pressed);
+        mapped_events(&steps, &mut events, &mut pressed, || None);
         assert_eq!(pressed, [Key::End, Key::Home, Key::X]);
         let downs: Vec<_> = events.iter().filter_map(|event| match event {
             Event::Key { key, modifiers, pressed: true, .. } => Some((*key, *modifiers)),
@@ -1287,7 +1403,7 @@ mod tests {
         let steps = keys::parse_action("Ctrl+Right Alt+1", false).unwrap();
         let mut events = Vec::new();
         let mut pressed = Vec::new();
-        launcher_events(&steps, &mut events, &mut pressed);
+        mapped_events(&steps, &mut events, &mut pressed, || None);
         let downs: Vec<_> = events.iter().filter_map(|event| match event {
             Event::Key { key, modifiers, pressed: true, .. } => Some((*key, *modifiers)),
             _ => None,
@@ -1298,6 +1414,58 @@ mod tests {
             (Key::Num1, Modifiers::ALT),
         ]);
         assert!(!events.iter().any(|event| matches!(event, Event::Text(_))));
+    }
+
+    #[test]
+    fn mapped_clipboard_chords_produce_the_same_events_as_native_shortcuts() {
+        let steps = keys::parse_action("Home Shift+End Ctrl+C Ctrl+X Ctrl+V", false).unwrap();
+        let mut events = Vec::new();
+        let mut pressed = Vec::new();
+        mapped_events(&steps, &mut events, &mut pressed, || Some("剪贴板".into()));
+        assert_eq!(pressed, [Key::Home, Key::End]);
+        assert_eq!(&events[4..], [Event::Copy, Event::Cut, Event::Paste("剪贴板".into())]);
+    }
+
+    #[test]
+    fn mapped_actions_edit_a_child_viewport_text_field() {
+        let ctx = egui::Context::default();
+        let mut text = String::from("ab");
+        let frame = |text: &mut String, events: Vec<Event>, focus| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                // 与 Settings/分离面板一样，在帧开始后、控件读取输入前追加事件。
+                ui.input_mut(|input| input.events.extend(events.iter().cloned()));
+                let edit = ui.text_edit_singleline(text);
+                if focus {
+                    edit.request_focus();
+                }
+            });
+            output.textures_delta.clear();
+        };
+        frame(&mut text, Vec::new(), true);
+        let steps = keys::parse_action("Home Right Backspace Ctrl+V", false).unwrap();
+        let mut edits = Vec::new();
+        mapped_events(&steps, &mut edits, &mut Vec::new(), || Some("新".into()));
+        frame(&mut text, edits, false);
+        assert_eq!(text, "新b");
+    }
+
+    #[test]
+    fn a_different_viewport_cannot_take_mapped_keys() {
+        let mut pending = PendingMappedKeys::default();
+        let settings = Hw(100);
+        let launcher = Hw(200);
+        let steps = keys::parse_action("Left", false).unwrap();
+        pending.push(settings, &steps);
+        assert!(pending.take(launcher, settings).is_empty());
+        assert_eq!(pending.take(settings, settings), [steps.clone()]);
+
+        pending.push(settings, &steps);
+        assert!(pending.take(settings, launcher).is_empty());
+        assert!(pending.take(settings, settings).is_empty());
+
+        pending.push(settings, &steps);
+        pending.discard(settings);
+        assert!(pending.take(settings, settings).is_empty());
     }
 
     fn rect() -> egui::Rect {

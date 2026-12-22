@@ -8,6 +8,7 @@ mod commands;
 mod config;
 mod desktop_ui;
 mod diag;
+mod foreground;
 mod gfx;
 mod hook;
 mod input;
