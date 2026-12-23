@@ -62,10 +62,10 @@ impl Engine {
         if e.key == self.key { return self.leader(e, find, clock); }
         if e.up != 0 { return make(wire::PASS); }
         let held = matches!(self.lead, Lead::Held { .. });
-        if let Lead::Held { at, live } = self.lead {
+        if let Lead::Held { at, .. } = self.lead {
             if self.wait != 0 && clock().saturating_sub(at) < self.wait {
                 self.spent();
-                return make(if live { wire::LEADER_THEN_PASS } else { wire::PASS });
+                return make(wire::PASS);
             }
         }
         let rule = find(e.key, e.mods, held);
@@ -89,24 +89,12 @@ impl Engine {
         let before = self.lead;
         let decision = self.key(e, &find, &clock);
         if e.editor == 0 || e.up != 0 { return decision; }
-        if e.key == self.key {
-            if matches!(before, Lead::Up) && e.mods & !e.own_mod != 0 && matches!(self.lead, Lead::Held { .. }) {
-                self.lead = Lead::Up;
-                return Decision::new(wire::PASS, 0, false);
-            }
-            if e.repeat != 0 && e.own_mod == 0 && matches!(before, Lead::Held { live: true, .. }) {
-                self.lead = Lead::Up;
-                return Decision::new(wire::LEADER_THEN_PASS, 0, false);
-            }
-        } else if matches!(before, Lead::Held { live: true, .. }) {
+        if e.key != self.key && matches!(before, Lead::Held { live: true, .. }) {
             match decision.kind {
-                wire::PASS | wire::LEADER_THEN_PASS if e.own_mod != 0 => {
-                    self.lead = before;
-                    return Decision::new(wire::PASS, 0, false);
-                }
                 wire::PASS | wire::LEADER_THEN_PASS => {
-                    self.lead = Lead::Up;
-                    return Decision::new(wire::LEADER_THEN_PASS, 0, false);
+                    // 组合期间的任意其他键都会取消 Leader 单按补发。
+                    self.spent();
+                    return Decision::new(wire::PASS, 0, false);
                 }
                 wire::PENDING => self.spent(),
                 _ => {}

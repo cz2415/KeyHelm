@@ -20,6 +20,7 @@ const LIMIT: usize = 10;
 const INPUT_HEIGHT: f32 = 44.0;
 const INPUT_PAD: f32 = 14.0;
 const INPUT_FONT: f32 = 15.0;
+const SEARCH_INPUT_ID: &str = "keyhelm-search";
 const DEBOUNCE: Duration = Duration::from_millis(80);
 
 pub(crate) enum Action {
@@ -69,6 +70,7 @@ pub(crate) struct Launcher {
     opening: Option<mpsc::Receiver<bool>>,
     note: Option<&'static str>,
     composing: bool,
+    pending_space: bool,
 }
 
 /// 标记与当前启动器绑定的后台会话。关闭窗口后唤醒回调通知插件取消。
@@ -106,7 +108,54 @@ impl Launcher {
             opening: None,
             note: None,
             composing: false,
+            pending_space: false,
         }
+    }
+
+    /// Remap 的 Leader 空格可能仍以原生事件到达搜索框。把它的文字留到抬起再提交。
+    pub(crate) fn filter_space_input(
+        &mut self,
+        ctx: &Context,
+        input: &mut egui::RawInput,
+        enabled: bool,
+    ) {
+        use egui::Event;
+
+        let editing =
+            self.focus || ctx.memory(|memory| memory.has_focus(egui::Id::unique(SEARCH_INPUT_ID)));
+        if !enabled || !input.focused || !editing {
+            self.pending_space = false;
+            return;
+        }
+
+        let mut from_space_press = false;
+        input.events.retain_mut(|event| {
+            // egui-winit 在同一批事件里先发送按键，再发送对应文字。
+            let follows_space = std::mem::take(&mut from_space_press);
+            match event {
+                Event::Key {
+                    key: Key::Space, pressed: true, modifiers, ..
+                } if !modifiers.alt && !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd => {
+                    from_space_press = true;
+                    false
+                }
+                Event::Text(text) if follows_space && text.as_str() == " " => {
+                    self.pending_space = true;
+                    false
+                }
+                Event::Key { key: Key::Space, pressed: false, .. }
+                    if std::mem::take(&mut self.pending_space) =>
+                {
+                    *event = Event::Text(" ".to_owned());
+                    true
+                }
+                Event::WindowFocused(false) => {
+                    self.pending_space = false;
+                    true
+                }
+                _ => true,
+            }
+        });
     }
 
     /// 重开当前搜索提供者，停用或刷新插件时让旧任务失效。
@@ -525,8 +574,10 @@ impl Launcher {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.input)
                             .frame(egui::Frame::NONE)
+                            // 外层居中只定位控件，内层须覆盖主题默认的靠上对齐。
+                            .align(egui::Align2::LEFT_CENTER)
                             .font(egui::FontId::proportional(INPUT_FONT))
-                            .id_salt("keyhelm-search")
+                            .id(egui::Id::unique(SEARCH_INPUT_ID))
                             .desired_width(ui.available_width().max(0.0))
                             .char_limit(384)
                             .hint_text(tr(
@@ -709,6 +760,50 @@ mod tests {
         // 没有渲染器来上传字体纹理，直接丢掉。
         output.textures_delta.clear();
         action
+    }
+
+    /// 用原生按键和文字事件模拟跨帧长按，检查搜索框收到的实际文字。
+    #[test]
+    fn search_inserts_only_one_space_when_leader_is_released() {
+        let cfg = Config::from_text("[plugins]\napp_search=false\n");
+        let ctx = Context::default();
+        let mut launcher = Launcher::new(&cfg, 0, &ctx);
+        let mut render = |events| {
+            let mut input = egui::RawInput { events, focused: true, ..Default::default() };
+            launcher.filter_space_input(&ctx, &mut input, true);
+            frame(&mut launcher, &cfg, &ctx, input.events, &[]);
+            launcher.text()
+        };
+        let press = || [key(Key::Space, true), egui::Event::Text(" ".to_owned())];
+        render(Vec::new());
+        assert_eq!(render(vec![egui::Event::Text("ab".to_owned())]), "ab");
+        assert_eq!(render(vec![key(Key::ArrowLeft, true), key(Key::ArrowLeft, false)]), "ab");
+        assert_eq!(render(press().to_vec()), "ab");
+        assert_eq!(render(press().into_iter().chain(press()).collect()), "ab");
+        assert_eq!(render(vec![key(Key::Space, false)]), "a b");
+        // 快速点按时，按下、文字、抬起可出现在同一帧。
+        assert_eq!(render(press().into_iter().chain([key(Key::Space, false)]).collect()), "a  b");
+    }
+
+    /// 窗口失焦会清除暂存空格，输入法提交和非按键产生的文字照常通过。
+    #[test]
+    fn search_space_filter_clears_on_focus_loss_and_preserves_ime_text() {
+        let cfg = Config::from_text("[plugins]\napp_search=false\n");
+        let ctx = Context::default();
+        let mut launcher = Launcher::new(&cfg, 0, &ctx);
+        let space = egui::Event::Text(" ".to_owned());
+        let down = key(Key::Space, true);
+        let up = key(Key::Space, false);
+        let mut input = egui::RawInput { focused: true, ..Default::default() };
+
+        input.events = vec![down.clone(), space.clone()];
+        launcher.filter_space_input(&ctx, &mut input, false);
+        assert_eq!(input.events, [down.clone(), space.clone()]);
+
+        let commit = egui::Event::Ime(egui::ImeEvent::Commit("候选".to_owned()));
+        input.events.extend([commit.clone(), egui::Event::WindowFocused(false), up.clone(), space.clone()]);
+        launcher.filter_space_input(&ctx, &mut input, true);
+        assert_eq!(input.events, [commit, egui::Event::WindowFocused(false), up, space]);
     }
 
     #[test]

@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 #[cfg(test)]
 use std::sync::mpsc;
 use std::sync::mpsc::Sender;
@@ -50,6 +50,18 @@ const REFRESH_MS: u32 = 250;
 /// 钩子只投递命令，由主线程消息循环执行窗口操作。
 const WM_RUN_COMMAND: u32 = WM_APP + 6;
 const WM_RELOAD_PLUGINS: u32 = WM_APP + 7;
+const WM_LAUNCHER_KEY: u32 = WM_APP + 9;
+
+struct LauncherWindowKey {
+    id: usize,
+    window: Hw,
+    key: KeyEvent,
+    repeat: bool,
+}
+
+static NEXT_LAUNCHER_KEY: AtomicUsize = AtomicUsize::new(1);
+static LAUNCHER_KEY_REQUEST: Mutex<Option<LauncherWindowKey>> = Mutex::new(None);
+
 #[derive(Default)]
 enum LaunchGesture {
     #[default]
@@ -178,8 +190,10 @@ struct HookState {
     remap: Remap,
     foreground: Foreground,
     held_maps: [Option<HeldMapping>; 256],
-    /// Leader 首次按下的原始键；需要补发时保留其扫描码。
-    leader_down: Option<KeyEvent>,
+    /// 尚未与其他键组合的 Leader，补发时保留首次按下的扫描码。
+    leader_tap: Option<KeyEvent>,
+    /// 仅由启动器消息补交、且仍未收到抬起的按键。
+    launcher_native_held: [bool; 256],
     run_keys: Vec<RunKey>,
     /// hints 模式用哪种检测.
     detector: Detector,
@@ -201,12 +215,22 @@ unsafe extern "system" fn ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         let is_key = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || up;
         if is_key && k.dwExtraInfo != MAGIC {
             let swallow = HK.with(|h| match h.borrow_mut().as_mut() {
-                Some(s) => s.on_key_event(KeyEvent {
-                    vk: k.vkCode as u16,
-                    scan: k.scanCode as u16,
-                    extended: k.flags.contains(LLKHF_EXTENDED),
-                    up,
-                }),
+                Some(s) => {
+                    let event = KeyEvent {
+                        vk: k.vkCode as u16,
+                        scan: k.scanCode as u16,
+                        extended: k.flags.contains(LLKHF_EXTENDED),
+                        up,
+                    };
+                    if up && usize::from(event.vk) < s.launcher_native_held.len() {
+                        s.launcher_native_held[usize::from(event.vk)] = false;
+                    }
+                    let swallowed = s.on_key_event(event);
+                    if !swallowed && desktop_ui::launcher_open() && s.cfg.plugins.requested("remap") {
+                        s.shared.keyboard.note_launcher_passed(event, k.time);
+                    }
+                    swallowed
+                }
                 None => false,
             });
             if swallow {
@@ -247,6 +271,28 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_RELOAD_PLUGINS => {
             reload_config();
             LRESULT(0)
+        }
+        WM_LAUNCHER_KEY => {
+            let handled = with_state(|state| {
+                if wp.0 == 0 {
+                    if !desktop_ui::launcher_open() {
+                        state.release_launcher_native_keys();
+                    }
+                    return false;
+                }
+                let request = {
+                    let mut pending = LAUNCHER_KEY_REQUEST.lock().unwrap();
+                    if pending.as_ref().map(|request| request.id) != Some(wp.0) {
+                        return false;
+                    }
+                    pending.take()
+                };
+                let Some(request) = request else { return false };
+                desktop_ui::launcher_open()
+                    && unsafe { GetForegroundWindow() } == request.window.get()
+                    && state.on_launcher_window_key(request.key, request.repeat)
+            }).unwrap_or(false);
+            LRESULT(handled as isize)
         }
         WM_QUIT_REQ => {
             PostQuitMessage(0);
@@ -294,12 +340,60 @@ impl HookState {
             remap,
             foreground: Foreground::default(),
             held_maps: [None; 256],
-            leader_down: None,
+            leader_tap: None,
+            launcher_native_held: [false; 256],
             run_keys: Vec::new(),
             detector: Detector::Window,
             base: Arc::default(),
             ctrl: HWND::default(),
         }
+    }
+
+    /// 接收漏过低级钩子的 Leader 手势，继续使用同一份配置和映射状态。
+    fn on_launcher_window_key(&mut self, event: KeyEvent, repeat: bool) -> bool {
+        let Some(leader) = self.cfg.leader.filter(|_| self.cfg.plugins.requested("remap")) else {
+            return false;
+        };
+        let code = usize::from(event.vk);
+        if event.vk != leader && self.remap.owned_leader().is_none() && self.leader_tap.is_none()
+            && !self.launcher_native_held[code] && keys::trigger_mod(event.vk) == 0
+        {
+            return false;
+        }
+        if (repeat || event.up) && !self.held[code] {
+            return false;
+        }
+        self.launcher_native_held[code] = !event.up;
+        self.handle_key_event(event, repeat)
+    }
+
+    /// 失焦时清理窗口收到但可能不会再送回此窗口的抬起事件。
+    fn release_launcher_native_keys(&mut self) {
+        if self.cfg.leader.is_some_and(|key| self.launcher_native_held[usize::from(key)]) {
+            self.leader_tap = None;
+            self.remap.reset();
+        }
+        self.run_keys.retain(|key| !self.launcher_native_held[key.code]);
+        let mut modifiers = self.key_mods;
+        for (code, held) in self.launcher_native_held.iter_mut().enumerate() {
+            if std::mem::take(held) {
+                self.held[code] = false;
+                self.remap_owned[code] = false;
+                self.held_maps[code] = None;
+                self.swallowed[code] = false;
+                modifiers &= !keys::trigger_mod(code as u16);
+            }
+        }
+        self.set_key_mods(modifiers);
+    }
+
+    /// 移动层使用合并左右侧后的修饰键状态。
+    fn set_key_mods(&mut self, modifiers: u16) {
+        self.key_mods = modifiers;
+        let classes = keys::mod_classes(modifiers);
+        self.mods.shift = classes & keys::SHIFT != 0;
+        self.mods.ctrl = classes & keys::CTRL != 0;
+        self.mods.alt = classes & keys::ALT != 0;
     }
 
     /// 换一份设置. leader 没变的话保留映射状态机的状态, 免得正按着的 leader 被打断.
@@ -362,22 +456,34 @@ impl HookState {
 
     /// 返回 true 表示这个原始按键由钩子接管。
     fn on_key_event(&mut self, event: KeyEvent) -> bool {
+        let repeat = !event.up && self.held.get(usize::from(event.vk)).copied().unwrap_or(false);
+        self.handle_key_event(event, repeat)
+    }
+
+    /// 两条输入路径共用按键状态和分发，重复标记由各自的消息来源提供。
+    fn handle_key_event(&mut self, event: KeyEvent, repeat: bool) -> bool {
         let code = usize::from(event.vk);
         let up = event.up;
         if code >= 256 {
             return false;
         }
-        let repeat = !up && self.held[code];
         self.held[code] = !up;
+        // 只要用户启用了高级重映射，Leader 的系统自动重复都必须先被宿主吞掉。
+        // 即使插件 DLL 暂时未加载，也不能让 Leader 退化成输入框里的连发字符。
+        if repeat
+            && self.cfg.plugins.requested("remap")
+            && self.cfg.leader == Some(event.vk)
+        {
+            return true;
+        }
+        // 即使另一个键随后被录制器或其他模式接管，也要取消这次 Leader 单按。
+        if !up && !repeat && self.leader_tap.is_some_and(|key| key.vk != event.vk) {
+            self.leader_tap = None;
+        }
 
         let bit = keys::trigger_mod(code as u16);
         if bit != 0 {
-            self.key_mods = if up { self.key_mods & !bit } else { self.key_mods | bit };
-            // 移动层等功能仍读通用状态。放开一侧时，另一侧仍可能按着。
-            let mods = keys::mod_classes(self.key_mods);
-            self.mods.shift = mods & keys::SHIFT != 0;
-            self.mods.ctrl = mods & keys::CTRL != 0;
-            self.mods.alt = mods & keys::ALT != 0;
+            self.set_key_mods(if up { self.key_mods & !bit } else { self.key_mods | bit });
         }
 
         // 触发键 / 移动键按着的时候按了别的键: 这次就不算"点一下"
@@ -537,7 +643,7 @@ impl HookState {
 
         let local_modes = Self::accepts_shortcuts();
         let activation = local_modes && self.activation.bindings.contains(event.vk);
-        // 兼容旧配置把同一个键同时设为入口和 Leader 的情形。
+        // 入口和 Leader 同键时，尚未被重映射接管的按下优先交给入口。
         let entry_leader = activation && self.cfg.leader == Some(event.vk)
             && self.remap.owned_leader() != Some(event.vk);
         if !self.hint_owned[code] && !entry_leader {
@@ -635,8 +741,10 @@ impl HookState {
     fn on_map_key(&mut self, event: KeyEvent, repeat: bool) -> Option<bool> {
         let code = usize::from(event.vk);
         let owns_leader = self.remap.owned_leader() == Some(event.vk);
-        if repeat && owns_leader {
-            // 已按住的 Leader 不交给旧版插件的编辑器自动重复分支，直到物理抬起。
+        let host_leader = self.cfg.plugins.requested("remap") && self.cfg.leader == Some(event.vk);
+        let pending_leader = self.leader_tap.is_some_and(|key| key.vk == event.vk);
+        if repeat && (owns_leader || pending_leader) {
+            // 首次按下已经接管，自动重复不能变成原键输入。
             return Some(true);
         }
         if repeat && self.remap_owned[code] {
@@ -654,51 +762,53 @@ impl HookState {
             }
             return Some(true);
         }
-        if repeat || (event.up && !owns_leader)
-            || (self.cfg.table.maps.is_empty() && !self.cfg.plugins.remap_enabled()) {
+        if repeat || (event.up && !owns_leader && !pending_leader)
+            || (self.cfg.table.maps.is_empty() && !self.cfg.plugins.remap_enabled() && !host_leader && !pending_leader) {
             return None;
         }
         let (window, changed) = self.foreground.update(self.cfg.table.uses_window_scope());
         if changed {
             self.remap.cancel_double_tap();
         }
-        // 普通窗口保留单点和未匹配 Leader 的原生输入，活动模式仍消费自己的普通操作。
         let editor = self.mode.is_none();
         let decision = self.remap.on_scoped_event(
             &self.cfg.table, self.foreground.identity(), event.vk, event.up,
             self.key_mods, repeat, editor, || self.shared.now_ns() / 1_000_000,
         );
-        if !event.up && self.remap.owned_leader() == Some(event.vk) {
-            self.leader_down = Some(event);
-        }
         match decision {
-            Decision::Pass => None,
-            Decision::Swallow => Some(true),
+            Decision::Pass | Decision::LeaderThenPass => {
+                if !event.up && !repeat && host_leader {
+                    // 插件未返回 Leader 时，宿主仍按配置接管 Leader，防止输入框漏出自动重复。
+                    self.leader_tap = Some(event);
+                    Some(true)
+                } else if event.up && pending_leader {
+                    let down = self.leader_tap.take();
+                    down.map(|down| self.queue_keys(KeyBatch::new([down, event]))).or(Some(true))
+                } else {
+                    None
+                }
+            }
+            Decision::Swallow => {
+                if !event.up && (self.remap.owned_leader() == Some(event.vk) || host_leader) {
+                    self.leader_tap = Some(event);
+                }
+                Some(true)
+            }
             Decision::PendingMap => {
                 if self.remap.owned_leader() != Some(event.vk) {
                     self.remap_owned[code] = true;
                 }
                 Some(true)
             }
-            Decision::Leader | Decision::LeaderThenPass => {
-                let down = self.leader_down.take().filter(|key| self.cfg.leader == Some(key.vk));
-                if !editor && self.mode.is_some() {
-                    return (decision == Decision::Leader).then_some(true);
-                }
-                Some(down.is_some_and(|down| {
-                    let batch = if decision == Decision::Leader {
-                        KeyBatch::new([down, event])
-                    } else {
-                        KeyBatch::new([down, down.released(), event])
-                    };
-                    let queued = self.queue_keys(batch);
-                    if queued && decision == Decision::LeaderThenPass && event.vk != down.vk {
-                        // 补发批次已包含 Leader 抬起，物理抬起不能再次传到应用。
-                        let leader = usize::from(down.vk);
-                        self.swallowed[leader] = self.held[leader];
+            Decision::Leader => {
+                let down = self.leader_tap.take();
+                if self.mode.is_none() {
+                    if let Some(down) = down {
+                        self.queue_keys(KeyBatch::new([down, event]));
                     }
-                    queued
-                }))
+                }
+                // 原始按下已被拦截，抬起也由钩子收尾。
+                Some(true)
             }
             Decision::Map(index) => {
                 if self.remap.owned_leader() != Some(event.vk) {
@@ -789,6 +899,7 @@ impl HookState {
 
     /// 模式切换会重置映射状态，把吞掉的 Leader 抬起交给公共按键跟踪。
     fn keep_leader_release(&mut self) {
+        self.leader_tap = None;
         if let Some(leader) = self.remap.owned_leader() {
             let code = usize::from(leader);
             self.swallowed[code] |= self.held[code];
@@ -1393,6 +1504,42 @@ pub fn shared() -> Option<Arc<Shared>> {
     with_state(|s| s.shared.clone())
 }
 
+/// 在窗口生成 WM_CHAR 前，询问键盘线程这个原生按键是否属于 Leader 映射。
+pub(crate) fn launcher_window_key(shared: &Shared, msg: &MSG) -> bool {
+    let ctrl = HWND(shared.ctrl_hwnd.load(Relaxed) as *mut _);
+    let Some((key, repeat)) = KeyEvent::from_window_message(msg) else { return false };
+    if ctrl.is_invalid() || shared.keyboard.take_launcher_passed(key, msg.time)
+        || !shared.cfg.lock().unwrap().plugins.requested("remap")
+    {
+        return false;
+    }
+    // 消息只携带进程内请求号，实际按键由窗口线程在当前消息循环收集。
+    let id = NEXT_LAUNCHER_KEY.fetch_add(1, Relaxed);
+    *LAUNCHER_KEY_REQUEST.lock().unwrap() = Some(LauncherWindowKey {
+        id, window: Hw(msg.hwnd.0 as isize), key, repeat,
+    });
+    let mut handled = 0;
+    let delivered = unsafe {
+        SendMessageTimeoutW(
+            ctrl, WM_LAUNCHER_KEY, WPARAM(id), LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut handled),
+        ).0 != 0
+    };
+    if !delivered {
+        LAUNCHER_KEY_REQUEST.lock().unwrap().take();
+    }
+    delivered && handled != 0
+}
+
+/// 启动器关闭或失焦后，通知键盘线程丢弃窗口输入留下的暂存状态。
+pub(crate) fn release_launcher_window_keys(shared: &Shared) {
+    shared.keyboard.clear_launcher_passed();
+    let ctrl = HWND(shared.ctrl_hwnd.load(Relaxed) as *mut _);
+    if !ctrl.is_invalid() {
+        let _ = unsafe { PostMessageW(Some(ctrl), WM_LAUNCHER_KEY, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// 换一份设置, 立刻生效.
 pub fn apply_config(cfg: Arc<Config>) {
     if let Some(shared) = shared() { shared.prepare_services(&cfg); }
@@ -1487,6 +1634,78 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing may reach the input thread");
     }
 
+    /// 启动器只收到窗口消息时，Leader 组合仍匹配原规则，原始字母不会交给输入框。
+    #[test]
+    fn launcher_window_keys_apply_leader_mappings_before_text_input() {
+        let shared = Shared::new(std::time::Duration::from_millis(500));
+        let (tx, rx) = mpsc::channel();
+        let mut hook = HookState::new(shared, tx);
+        hook.apply(Arc::new(Config::from_text(r#"
+[keys]
+leader = space
+leader_wait = 0
+
+[map]
+1 = leader+h > left
+2 = leader+j > down
+3 = leader+k > up
+4 = leader+l > right
+5 = leader+shift+h > shift+left
+"#)));
+        desktop_ui::set_test_ui(Some(launcher_ui()));
+        let space = KeyEvent::virtual_key(vk::SPACE as u16, false);
+        assert!(hook.on_launcher_window_key(space, false));
+        assert!(hook.on_launcher_window_key(space, true));
+        for &letter in b"HJKL" {
+            let key = KeyEvent::virtual_key(u16::from(letter), false);
+            assert!(hook.on_launcher_window_key(key, false));
+            assert!(hook.on_launcher_window_key(key.released(), false));
+        }
+        // 先由低级钩子放行 Shift；窗口收到同一事件时不应该再次改变匹配状态。
+        let shift = KeyEvent::virtual_key(vk::LSHIFT as u16, false);
+        assert!(!hook.on_key_event(shift));
+        hook.shared.keyboard.note_launcher_passed(shift, 11);
+        assert!(hook.shared.keyboard.take_launcher_passed(shift, 11));
+        assert!(!hook.launcher_native_held[vk::LSHIFT]);
+        let h = KeyEvent::virtual_key(u16::from(b'H'), false);
+        assert!(hook.on_launcher_window_key(h, false));
+        assert!(hook.on_launcher_window_key(h.released(), false));
+        assert!(!hook.on_launcher_window_key(shift.released(), false));
+        assert!(hook.on_launcher_window_key(space.released(), false));
+
+        assert_eq!(desktop_ui::test_take_host_keys(), [
+            vec![keys::Step::Key { mods: 0, vk: vk::LEFT as u16 }],
+            vec![keys::Step::Key { mods: 0, vk: vk::DOWN as u16 }],
+            vec![keys::Step::Key { mods: 0, vk: vk::UP as u16 }],
+            vec![keys::Step::Key { mods: 0, vk: vk::RIGHT as u16 }],
+            vec![keys::Step::Key { mods: keys::SHIFT, vk: vk::LEFT as u16 }],
+        ]);
+        assert!(rx.try_recv().is_err(), "mapped chords must not replay Space or the letter");
+
+        // 低级钩子收到 Space，窗口消息补交后半段。
+        assert!(hook.on_key_event(space));
+        assert!(hook.on_launcher_window_key(h, false));
+        assert!(hook.on_launcher_window_key(h.released(), false));
+        assert!(hook.on_launcher_window_key(space.released(), false));
+        assert_eq!(desktop_ui::test_take_host_keys(), [
+            vec![keys::Step::Key { mods: 0, vk: vk::LEFT as u16 }],
+        ]);
+        assert!(rx.try_recv().is_err());
+
+        // 单按仍在抬起时补发一次，失焦时则丢弃暂存的按下。
+        assert!(hook.on_launcher_window_key(space, false));
+        hook.release_launcher_native_keys();
+        assert!(!hook.on_launcher_window_key(space.released(), false));
+        assert!(rx.try_recv().is_err());
+        assert!(hook.on_launcher_window_key(space, false));
+        assert!(hook.on_launcher_window_key(space, true));
+        assert!(hook.on_launcher_window_key(space.released(), false));
+        let Cmd::Replay(batch, None) = rx.try_recv().unwrap() else { panic!("expected a key tap") };
+        assert_eq!(batch.events(), [space, space.released()]);
+        assert!(rx.try_recv().is_err());
+        desktop_ui::set_test_ui(None);
+    }
+
     #[test]
     fn settings_receive_mapped_keys_even_after_switching_from_the_launcher() {
         let shared = Shared::new(std::time::Duration::from_millis(500));
@@ -1523,6 +1742,54 @@ mod tests {
         assert!(hook.on_key(b'J'.into(), true));
         assert!(hook.on_key(vk::SPACE, true));
         assert_eq!(desktop_ui::test_take_host_keys(), [vec![keys::Step::Key { mods: 0, vk: vk::DOWN as u16 }]]);
+        assert!(rx.try_recv().is_err());
+        desktop_ui::set_test_ui(None);
+    }
+
+    #[test]
+    fn custom_leader_replays_one_tap_and_keeps_preheld_shift_available() {
+        let shared = Shared::new(std::time::Duration::from_millis(500));
+        let (tx, rx) = mpsc::channel();
+        let mut hook = HookState::new(shared, tx);
+        hook.apply(Arc::new(Config::from_text(r#"
+[keys]
+leader = f8
+
+[map]
+1 = leader+shift+h > shift+left
+"#)));
+        desktop_ui::set_test_ui(Some(launcher_ui()));
+        let leader = KeyEvent { vk: 0x77, scan: 0x42, extended: false, up: false };
+
+        // Shift 先按也要接管 Leader。未绑定的 Z 放行，同一次按住仍可继续用 H。
+        assert!(!hook.on_key(vk::LSHIFT, false));
+        assert!(hook.on_key_event(leader));
+        assert!(!hook.on_key(b'Z'.into(), false));
+        assert!(!hook.on_key(b'Z'.into(), true));
+        assert!(hook.on_key(b'H'.into(), false));
+        assert!(hook.on_key(b'H'.into(), true));
+        assert!(hook.on_key_event(leader.released()));
+        assert!(!hook.on_key(vk::LSHIFT, true));
+        assert_eq!(desktop_ui::test_take_host_keys(), [vec![keys::Step::Key {
+            mods: keys::SHIFT,
+            vk: vk::LEFT as u16,
+        }]]);
+        assert!(rx.try_recv().is_err());
+
+        // 第二个键即使只是修饰键，也会取消 Leader 的单按补发。
+        assert!(hook.on_key_event(leader));
+        assert!(!hook.on_key(vk::LSHIFT, false));
+        assert!(!hook.on_key(vk::LSHIFT, true));
+        assert!(hook.on_key_event(leader.released()));
+        assert!(rx.try_recv().is_err());
+
+        // 用户配置的 F8 按住时吞掉连发，松开只按原扫描码补发一次。
+        assert!(hook.on_key_event(leader));
+        assert!(hook.on_key_event(leader));
+        assert!(rx.try_recv().is_err());
+        assert!(hook.on_key_event(leader.released()));
+        let Cmd::Replay(batch, None) = rx.try_recv().unwrap() else { panic!("expected a key tap") };
+        assert_eq!(batch.events(), [leader, leader.released()]);
         assert!(rx.try_recv().is_err());
         desktop_ui::set_test_ui(None);
     }
@@ -1814,37 +2081,41 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut hook = HookState::new(shared, tx);
         let win = KeyEvent { vk: 0x5c, scan: 0x5c, extended: true, up: false };
-        let space = KeyEvent { vk: vk::SPACE as u16, scan: 0x39, extended: false, up: false };
+        // 使用未绑定的 F9 验证普通键放行顺序。配置为 Leader 的键会被单独接管。
+        let key = KeyEvent { vk: 0x78, scan: 0x43, extended: false, up: false };
         assert!(hook.on_key_event(win));
-        assert!(hook.on_key_event(space));
+        assert!(hook.on_key_event(key));
         // 模拟输入线程尚在执行鼠标动作。连发和抬起也必须待前面的组合送出。
-        assert!(hook.on_key_event(space));
+        assert!(hook.on_key_event(key));
         assert!(hook.on_key_event(win.released()));
-        assert!(hook.on_key_event(space.released()));
+        assert!(hook.on_key_event(key.released()));
         let batches = rx.try_iter().filter_map(|cmd| match cmd {
             Cmd::Replay(batch, None) => Some(batch.events().to_vec()),
             _ => None,
         }).collect::<Vec<_>>();
-        assert_eq!(batches, [vec![win, space], vec![space], vec![win.released()], vec![space.released()]]);
+        assert_eq!(batches, [vec![win, key], vec![key], vec![win.released()], vec![key.released()]]);
     }
 
     #[test]
-    fn young_leader_and_following_key_are_replayed_in_the_same_batch() {
+    fn pressing_another_key_before_the_leader_delay_cancels_the_tap() {
         let shared = Shared::new(std::time::Duration::from_millis(500));
         let (tx, rx) = std::sync::mpsc::channel();
         let mut hook = HookState::new(shared, tx);
-        hook.apply(Arc::new(Config::from_text("[keys]\nleader=space\nleader_wait=500\n")));
+        hook.apply(Arc::new(Config::from_text(r#"
+[keys]
+leader = space
+leader_wait = 500
+
+[map]
+1 = leader+a > left
+"#)));
         let leader = KeyEvent { vk: vk::SPACE as u16, scan: 0x39, extended: false, up: false };
         let letter = KeyEvent { vk: u16::from(b'A'), scan: 0x1e, extended: false, up: false };
         assert!(hook.on_key_event(leader));
-        assert!(hook.on_key_event(letter));
-        assert!(hook.on_key_event(letter.released()));
+        assert!(!hook.on_key_event(letter));
+        assert!(!hook.on_key_event(letter.released()));
         assert!(hook.on_key_event(leader.released()));
-        let batches = rx.try_iter().filter_map(|cmd| match cmd {
-            Cmd::Replay(batch, None) => Some(batch.events().to_vec()),
-            _ => None,
-        }).collect::<Vec<_>>();
-        assert_eq!(batches, [vec![leader, leader.released(), letter], vec![letter.released()]]);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

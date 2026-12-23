@@ -1,6 +1,5 @@
 //! 设置窗口独占正在录制的手势。低级钩子和原生窗口消息共用一份录制状态。
 
-use std::ffi::c_void;
 use std::sync::{
     atomic::{AtomicIsize, Ordering::Relaxed},
     Mutex,
@@ -9,14 +8,10 @@ use std::time::{Duration, Instant};
 
 use egui::{Context, ViewportId};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::{
-    Ime::ImmGetVirtualKey,
-    KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VSC_TO_VK_EX, VK_PACKET, VK_PROCESSKEY},
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetMessageExtraInfo, MSG, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_PACKET, VK_PROCESSKEY};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, MSG};
 
+use crate::input::KeyEvent;
 use crate::{keys, util::vk};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -299,30 +294,12 @@ fn dispatch(hwnd: isize, key: u16, up: bool, repeat: bool) -> Option<bool> {
     handled
 }
 
-/// Win32 的消息键码会合并修饰键左右侧，按扫描码和扩展标志还原。
-fn sided_key(key: u16, flags: usize) -> u16 {
-    let extended = flags & (1 << 24) != 0;
-    match usize::from(key) {
-        vk::SHIFT if (flags >> 16) & 0xff == 0x36 => vk::RSHIFT as u16,
-        vk::SHIFT => vk::LSHIFT as u16,
-        vk::CONTROL if extended => vk::RCONTROL as u16,
-        vk::CONTROL => vk::LCONTROL as u16,
-        vk::MENU if extended => vk::RMENU as u16,
-        vk::MENU => vk::LMENU as u16,
-        _ => key,
-    }
-}
-
 /// 全局钩子未收到输入时，窗口消息仍可录制。返回 true 阻止生成 WM_CHAR 和控件快捷键。
-///
-/// Safety: winit 必须传入当前回调期间有效的 Win32 MSG。
-pub(crate) unsafe fn window_message(message: *const c_void) -> bool {
+pub(crate) fn window_message(msg: &MSG) -> bool {
     let hwnd = WINDOW.load(Relaxed);
-    if hwnd == 0 || message.is_null() {
+    if hwnd == 0 {
         return false;
     }
-    // winit 在回调期间传入活着的 Win32 MSG。
-    let msg = unsafe { &*message.cast::<MSG>() };
     if unsafe { GetForegroundWindow() }.0 as isize != hwnd {
         lose_focus(hwnd);
         return false;
@@ -330,26 +307,8 @@ pub(crate) unsafe fn window_message(message: *const c_void) -> bool {
     if hwnd != msg.hwnd.0 as isize {
         return false;
     }
-    let up = match msg.message {
-        WM_KEYUP | WM_SYSKEYUP => true,
-        WM_KEYDOWN | WM_SYSKEYDOWN => false,
-        _ => return false,
-    };
-    if unsafe { GetMessageExtraInfo() }.0 as usize == crate::input::MAGIC {
-        return false;
-    }
-    let flags = msg.lParam.0 as usize;
-    let mut key = msg.wParam.0 as u16;
-    if key == VK_PROCESSKEY.0 {
-        key = unsafe { ImmGetVirtualKey(msg.hwnd) } as u16;
-        if key == VK_PROCESSKEY.0 {
-            // 某些输入法不会在抬起时保留虚拟键，按消息中的扫描码查回原键。
-            let scan = (flags >> 16) & 0xff;
-            let extended = if flags & (1 << 24) != 0 { 0xe000 } else { 0 };
-            key = unsafe { MapVirtualKeyW((scan | extended) as u32, MAPVK_VSC_TO_VK_EX) } as u16;
-        }
-    }
-    dispatch(hwnd, sided_key(key, flags), up, flags & (1 << 30) != 0).unwrap_or(false)
+    let Some((key, repeat)) = KeyEvent::from_window_message(msg) else { return false };
+    dispatch(hwnd, key.vk, key.up, repeat).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -369,10 +328,10 @@ mod tests {
     #[test]
     fn shortcut_recording_preserves_leader_and_native_modifier_sides() {
         let mut state = recorder(true, Some(vk::SPACE as u16));
-        let ctrl = sided_key(vk::CONTROL as u16, 1 << 24);
+        let ctrl = crate::input::sided_key(vk::CONTROL as u16, 0, true);
         assert_eq!(ctrl, vk::RCONTROL as u16);
-        assert_eq!(sided_key(vk::MENU as u16, 0), vk::LMENU as u16);
-        assert_eq!(sided_key(vk::SHIFT as u16, 0x36 << 16), vk::RSHIFT as u16);
+        assert_eq!(crate::input::sided_key(vk::MENU as u16, 0, false), vk::LMENU as u16);
+        assert_eq!(crate::input::sided_key(vk::SHIFT as u16, 0x36, false), vk::RSHIFT as u16);
         assert_eq!(state.key(vk::SPACE as u16, false, false), Some(true));
         assert_eq!(state.key(ctrl, false, false), Some(true));
         assert_eq!(state.key(b'J' as u16, false, false), Some(true));

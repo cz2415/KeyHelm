@@ -297,7 +297,7 @@ pub enum Decision {
     Run { index: usize, fire: bool },
     /// leader 的抬起: 吞掉, 把 leader 自己发出去.
     Leader,
-    /// leader 按下还没到 `wait` 毫秒就按了这个键: 先把 leader 自己发出去, 这个键照常交给应用.
+    /// 插件 ABI 的提前补发请求。宿主只放行当前键，Leader 单按由宿主统一处理。
     LeaderThenPass,
 }
 
@@ -597,36 +597,36 @@ mod tests {
     }
 
     #[test]
-    fn editor_keeps_ordinary_space_and_ends_unmatched_leader() {
+    fn editor_delays_ordinary_space_until_leader_release() {
         let t = table(&[("space+u", "home")]);
         let mut r = Remap::with_wait(Some(0x20), 40);
         let mut key = |vk, up, repeat, now| r.on_editor_event(&t, vk, up, 0, repeat, || now);
         assert_eq!(key(0x20, false, false, T), Decision::Swallow);
-        assert_eq!(key(u16::from(b'Z'), false, false, T + 80), Decision::LeaderThenPass);
-        assert_eq!(key(u16::from(b'U'), false, false, T + 90), Decision::Pass);
-        assert_eq!(key(0x20, true, false, T + 100), Decision::Pass);
+        assert_eq!(key(u16::from(b'Z'), false, false, T + 80), Decision::Pass);
+        assert_eq!(key(u16::from(b'U'), false, false, T + 90), Decision::Map(0));
+        assert_eq!(key(0x20, true, false, T + 100), Decision::Swallow);
 
         assert_eq!(key(0x20, false, false, T + 200), Decision::Swallow);
-        assert_eq!(key(u16::from(b'U'), false, false, T + 210), Decision::LeaderThenPass);
-        assert_eq!(key(0x20, true, false, T + 220), Decision::Pass);
+        assert_eq!(key(u16::from(b'U'), false, false, T + 210), Decision::Pass);
+        assert_eq!(key(0x20, true, false, T + 220), Decision::Swallow);
 
         assert_eq!(key(0x20, false, false, T + 300), Decision::Swallow);
         assert_eq!(key(0x20, true, false, T + 320), Decision::Leader);
         assert_eq!(key(0x20, false, false, T + 400), Decision::Swallow);
-        assert_eq!(key(0x20, false, true, T + 800), Decision::LeaderThenPass);
-        assert_eq!(key(0x20, false, true, T + 900), Decision::Pass);
-        assert_eq!(key(0x20, true, false, T + 950), Decision::Pass);
+        assert_eq!(key(0x20, false, true, T + 800), Decision::Swallow);
+        assert_eq!(key(0x20, false, true, T + 900), Decision::Swallow);
+        assert_eq!(key(0x20, true, false, T + 950), Decision::Leader);
     }
 
     #[test]
-    fn editor_keeps_modifier_prefixes_and_passes_unbound_ctrl_space() {
+    fn editor_keeps_preheld_modifiers_without_repeating_leader() {
         let t = table(&[("space+lshift+x", "shift+home")]);
         let mut r = Remap::new(Some(0x20));
         let left_shift = keys::trigger_mod(0xA0);
         let left_ctrl = keys::trigger_mod(0xA2);
         let mut key = |vk, up, mods| r.on_editor_event(&t, vk, up, mods, false, || T);
-        assert_eq!(key(0x20, false, left_ctrl), Decision::Pass);
-        assert_eq!(key(0x20, true, left_ctrl), Decision::Pass);
+        assert_eq!(key(0x20, false, left_ctrl), Decision::Swallow);
+        assert_eq!(key(0x20, true, left_ctrl), Decision::Leader);
 
         assert_eq!(key(0x20, false, 0), Decision::Swallow);
         assert_eq!(key(0xA0, false, left_shift), Decision::Pass);
@@ -736,12 +736,12 @@ mod tests {
         let mut r = Remap::with_wait(Some(0x20), 60);
         // 打字快: 空格按下 20 ms 后 h 就按下了. 先发空格, h 照常过去
         assert_eq!(r.on_key(&t, 0x20, false, 0, false, 1000), Decision::Swallow);
-        assert_eq!(r.on_key(&t, 0x48, false, 0, false, 1020), Decision::LeaderThenPass);
+        assert_eq!(r.on_key(&t, 0x48, false, 0, false, 1020), Decision::Pass);
         assert_eq!(r.on_key(&t, 0x48, true, 0, false, 1050), Decision::Pass);
         assert_eq!(r.on_key(&t, 0x20, true, 0, false, 1070), Decision::Swallow, "the space was already sent");
         // 按住够了 60 ms 才是快捷键
         assert_eq!(r.on_key(&t, 0x20, false, SHIFT, false, 2000), Decision::Swallow);
-        assert_eq!(r.on_key(&t, 0x4A, false, SHIFT, false, 2059), Decision::LeaderThenPass);
+        assert_eq!(r.on_key(&t, 0x4A, false, SHIFT, false, 2059), Decision::Pass);
         assert_eq!(r.on_key(&t, 0x20, true, SHIFT, false, 2080), Decision::Swallow);
         assert_eq!(r.on_key(&t, 0x20, false, 0, false, 3000), Decision::Swallow);
         assert_eq!(r.on_key(&t, 0x48, false, 0, false, 3060), Decision::Map(1));

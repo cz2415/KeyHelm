@@ -24,7 +24,7 @@ User command IDs such as `user.open-notes` are editable. Renaming a command upda
 
 Type `@` in the launcher to list commands, then type their full name, display name, or an alias. An exact alias appears ahead of partial matches. Use `↑` and `↓` to select a result and `Enter` to run it. Command search works without the Application search plugin.
 
-Leader shortcuts from **Advanced remapping** work in the search box as well: hold `Space` and press a mapped key (for example `J` / `K` to move through results, `O` to open). They also work while an input method is composing; a plain tap of `Space` still goes to the input method to pick a candidate. While composing, the native arrow keys and `Enter` stay with the input method.
+Leader shortcuts from **Advanced remapping** also work in the search box. With the default bindings, hold `Space` and press `H` / `L` to move the text cursor, `J` / `K` to move through results, or `O` to open. Holding Leader does not repeat its original key. Releasing it sends one keystroke only if you pressed no other key while holding it. While composing, a plain tap of `Space` can still pick a candidate, and native arrow keys and `Enter` go to the input method.
 
 Plugins can supply dynamic results through `onMainPush`. For example, after installing the starter plugin, enter `@demo.snippets/search meeting` to see results as you type. Panels open inside the launcher. Use **Detach window** to move a panel into its own window, **Return to launcher** to move it back, or `Esc` to leave it.
 

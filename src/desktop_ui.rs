@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    SendMessageTimeoutW, SetForegroundWindow, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
+    SendMessageTimeoutW, SetForegroundWindow, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
 };
 use winit::platform::windows::EventLoopBuilderExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -94,6 +94,7 @@ impl Connection {
                         continue;
                     }
                     let cfg = shared.cfg.lock().unwrap().clone();
+                    let window_keys = shared.clone();
                     let options = eframe::NativeOptions {
                         viewport: ViewportBuilder::default()
                             .with_title("KeyHelm")
@@ -110,10 +111,17 @@ impl Connection {
                             .with_visible(false)
                             .with_taskbar(false)
                             .with_always_on_top(),
-                        event_loop_builder: Some(Box::new(|event_loop| {
-                            event_loop.with_any_thread(true).with_msg_hook(|message| {
-                                // winit 提供本线程当前处理的 Win32 MSG。
-                                unsafe { crate::settings_egui::recording::window_message(message) }
+                        event_loop_builder: Some(Box::new(move |event_loop| {
+                            event_loop.with_any_thread(true).with_msg_hook(move |message| {
+                                // winit 提供本线程当前处理的 Win32 MSG，借用不离开回调。
+                                let Some(msg) = (unsafe { message.cast::<MSG>().as_ref() }) else {
+                                    return false;
+                                };
+                                crate::settings_egui::recording::window_message(msg)
+                                    || (LAUNCHER_OPEN.load(Relaxed)
+                                        && msg.hwnd.0 as isize == ROOT_HWND.load(Relaxed)
+                                        && is_root_foreground()
+                                        && crate::hook::launcher_window_key(&window_keys, msg))
                             });
                         })),
                         renderer: eframe::Renderer::Glow,
@@ -717,6 +725,9 @@ impl Desktop {
         self.position = None;
         let previous = self.launcher.take().map(|launcher| launcher.previous);
         self.hide_root(ctx);
+        if previous.is_some() {
+            crate::hook::release_launcher_window_keys(&self.shared);
+        }
         if restore {
             if let Some(previous) = previous {
                 restore_foreground(previous);
@@ -1239,8 +1250,15 @@ impl eframe::App for Desktop {
     }
 
     /// 根视口保留在帧输入开始时注入，让启动器能区分映射和原生输入法按键。
-    fn raw_input_hook(&mut self, _ctx: &Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
         if raw_input.viewport_id == ViewportId::ROOT {
+            if let Some(launcher) = &mut self.launcher {
+                let search_visible = self.panel.as_ref().is_none_or(|panel| panel.detached);
+                let space_is_leader =
+                    self.cfg.leader == Some(0x20) && self.cfg.plugins.requested("remap");
+                // 先处理原生空格。映射动作已经是完整的键序列，直接交给输入框。
+                launcher.filter_space_input(ctx, raw_input, search_visible && space_is_leader);
+            }
             self.injected.clear();
             append_mapped_keys(
                 ROOT_HWND.load(Relaxed),

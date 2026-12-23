@@ -1,19 +1,23 @@
 //! 输入线程. 所有 SendInput 都从这里串行发出, 保证按下 / 移动 / 抬起的先后顺序.
 
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::Input::Ime::ImmGetVirtualKey;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetMessageExtraInfo, MSG, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
 use crate::app::Shared;
 use crate::keys::{self, Mouse, Step};
 use crate::logic::Act;
 use crate::plugins::mouse as mouse_plugin;
 use crate::run::Invocation;
-use crate::util::{cursor_pos, virtual_screen, Hw, Pt};
+use crate::util::{cursor_pos, virtual_screen, vk, Hw, Pt};
 
 /// 写进 dwExtraInfo 的KeyHelm 标记. 低级钩子看到它就知道是自己注入的, 原样放行.
 pub const MAGIC: usize = 0x4B48_4C4D;
@@ -31,6 +35,35 @@ pub(crate) struct KeyEvent {
 }
 
 impl KeyEvent {
+    /// 从当前消息循环的键盘消息取回物理键，跳过本进程补发的事件。
+    pub(crate) fn from_window_message(msg: &MSG) -> Option<(Self, bool)> {
+        let up = match msg.message {
+            WM_KEYUP | WM_SYSKEYUP => true,
+            WM_KEYDOWN | WM_SYSKEYDOWN => false,
+            _ => return None,
+        };
+        if unsafe { GetMessageExtraInfo() }.0 as usize == MAGIC {
+            return None;
+        }
+        let flags = msg.lParam.0 as usize;
+        let scan = ((flags >> 16) & 0xff) as u16;
+        let extended = flags & (1 << 24) != 0;
+        let mut key = msg.wParam.0 as u16;
+        if key == VK_PROCESSKEY.0 {
+            key = unsafe { ImmGetVirtualKey(msg.hwnd) } as u16;
+            if key == VK_PROCESSKEY.0 {
+                // 部分输入法会在抬起时丢掉原键，改从扫描码恢复。
+                let full_scan = u32::from(scan) | if extended { 0xe000 } else { 0 };
+                key = unsafe { MapVirtualKeyW(full_scan, MAPVK_VSC_TO_VK_EX) } as u16;
+            }
+        }
+        if key == 0 || key >= 256 || key == VK_PACKET.0 || key == VK_PROCESSKEY.0 {
+            return None;
+        }
+        let vk = sided_key(key, scan, extended);
+        Some((Self { vk, scan, extended, up }, !up && flags & (1 << 30) != 0))
+    }
+
     /// 没有原始扫描码的生成键走虚拟键路径。
     pub fn virtual_key(vk: u16, up: bool) -> Self {
         Self { vk, scan: 0, extended: extended(vk), up }
@@ -39,6 +72,19 @@ impl KeyEvent {
     /// 需要归还被接管的键时，沿用按下事件的扫描码。
     pub fn released(self) -> Self {
         Self { up: true, ..self }
+    }
+}
+
+/// 窗口消息会合并修饰键左右侧，按扫描码和扩展标记还原。
+pub(crate) fn sided_key(key: u16, scan: u16, extended: bool) -> u16 {
+    match usize::from(key) {
+        vk::SHIFT if scan == 0x36 => vk::RSHIFT as u16,
+        vk::SHIFT => vk::LSHIFT as u16,
+        vk::CONTROL if extended => vk::RCONTROL as u16,
+        vk::CONTROL => vk::LCONTROL as u16,
+        vk::MENU if extended => vk::RMENU as u16,
+        vk::MENU => vk::LMENU as u16,
+        _ => key,
     }
 }
 
@@ -77,9 +123,35 @@ pub(crate) struct Keyboard {
     /// 低 16 位为已送达状态，高 16 位为动作完成后应恢复的已放行状态。
     mods: AtomicU32,
     pending: AtomicU32,
+    /// 钩子已放行、可能随后进入启动器窗口消息队列的键。
+    launcher_passed: Mutex<VecDeque<(u32, u16, bool)>>,
 }
 
 impl Keyboard {
+    /// 低级钩子与窗口消息使用同一个系统时间戳。
+    pub(crate) fn note_launcher_passed(&self, key: KeyEvent, time: u32) {
+        let mut passed = self.launcher_passed.lock().unwrap();
+        if passed.len() == 64 {
+            passed.pop_front();
+        }
+        passed.push_back((time, key.vk, key.up));
+    }
+
+    /// 已通过钩子处理的事件直接交给窗口，避免重复匹配和跨线程等待。
+    pub(crate) fn take_launcher_passed(&self, key: KeyEvent, time: u32) -> bool {
+        let mut passed = self.launcher_passed.lock().unwrap();
+        let Some(index) = passed.iter().position(|&event| event == (time, key.vk, key.up)) else {
+            return false;
+        };
+        passed.remove(index);
+        true
+    }
+
+    /// 每次关闭启动器时丢弃未被窗口取走的记录。
+    pub(crate) fn clear_launcher_passed(&self) {
+        self.launcher_passed.lock().unwrap().clear();
+    }
+
     pub fn pending(&self) -> bool {
         self.pending.load(Acquire) != 0
     }
