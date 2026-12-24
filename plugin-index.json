@@ -35,11 +35,6 @@
           "version": "0.1.1",
           "min_host": "0.1.0",
           "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.1/file_search-0.1.1-windows-x64.zip"
-        },
-        {
-          "version": "0.1.0",
-          "min_host": "0.1.0",
-          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/file_search-0.1.0-windows-x64.zip"
         }
       ]
     },
@@ -120,12 +115,7 @@
         {
           "version": "0.1.1",
           "min_host": "0.1.0",
-          "url": "https://github.com/cz2415/KeyHelm/releases/download/plugin-pinned_apps-v0.1.1/pinned_apps-0.1.1-windows-x64.zip"
-        },
-        {
-          "version": "0.1.0",
-          "min_host": "0.1.0",
-          "url": "https://github.com/cz2415/KeyHelm/releases/download/plugin-pinned_apps-v0.1.0/pinned_apps-0.1.0-windows-x64.zip"
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.1/pinned_apps-0.1.1-windows-x64.zip"
         }
       ]
     }
