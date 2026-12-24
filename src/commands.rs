@@ -24,7 +24,7 @@ pub(crate) struct UserCommand {
 }
 
 impl UserCommand {
-    /// 表单中路径独立填写，参数按旧配置的双引号规则解析。
+    /// 表单中路径独立填写，参数按文本框的双引号规则解析。
     pub fn from_fields(primary: &str, args: &str, en: bool) -> Result<Self, String> {
         let primary = primary.trim();
         if primary.is_empty() || primary.contains(['\r', '\n', '\0']) || args.contains(['\r', '\n', '\0']) {
@@ -46,19 +46,7 @@ impl UserCommand {
         (&self.run.program, argument_text(&self.run.args))
     }
 
-    /// INI 保存程序和参数的实际值，原始引号、空参数和反斜杠均可往返。
-    pub fn action_text(&self) -> String {
-        let mut action = String::from("{run:");
-        push_argument(&mut action, &self.run.program);
-        for arg in &self.run.args {
-            action.push(' ');
-            push_argument(&mut action, arg);
-        }
-        action.push('}');
-        action
-    }
-
-    /// 本地编辑和手写 INI 共用同一项动作校验。
+    /// 设置界面和配置文件共用同一项动作校验。
     pub fn valid(&self) -> bool {
         !self.run.program.trim().is_empty()
             && !self.run.program.contains(['\r', '\n', '\0'])
@@ -282,22 +270,6 @@ pub(crate) struct PluginCommand {
 }
 
 impl PluginCommand {
-    pub fn parse(action: &str) -> Option<Self> {
-        let (id, key) = action.trim().strip_prefix("{plugin:")?.strip_suffix('}')?.split_once('/')?;
-        // 已保存的独立网格命令继续指向合并后的九宫格入口。
-        let (id, key) = if (id, key) == ("grid", "open") { ("screen_search", "grid") } else { (id, key) };
-        (crate::plugin_definition::valid_id(id) && crate::plugin_definition::valid_key(key))
-            .then(|| Self { plugin: id.into(), key: key.into() })
-    }
-
-    pub fn mode(&self) -> Option<crate::keys::Builtin> {
-        match (self.plugin.as_str(), self.key.as_str()) {
-            ("screen_search", "grid") => Some(crate::keys::Builtin::Grid),
-            ("screen_search", "open") => Some(crate::keys::Builtin::Hints),
-            _ => None,
-        }
-    }
-
     /// 输入回调只提交一条请求。原生插件在系统线程池运行。
     pub fn submit(self: Arc<Self>, shared: Arc<crate::app::Shared>, foreground: isize) {
         // 面板和动态搜索命令由宿主打开；普通插件命令继续走旧 ABI。
@@ -361,7 +333,7 @@ mod plugin_tests {
         let mut cfg = Config::default().with_installed_plugins();
         assert_eq!(cfg.plugin_setting("demo.echo", "message").as_deref(), Some("hello"));
         let output = PathBuf::from(sandbox).join("plugin-result.txt");
-        let action = "{plugin:demo.echo/show}";
+        let action = "{command:demo.echo/show}";
         cfg.set_plugin_setting("demo.echo", "message", " 你好，KM！ ").unwrap();
         cfg.set_plugin_setting("demo.echo", "output", output.to_str().unwrap()).unwrap();
         cfg.maps.push(("f8".into(), action.into()));
@@ -369,7 +341,8 @@ mod plugin_tests {
         assert_eq!(cfg.plugin_setting("demo.echo", "message").as_deref(), Some(" 你好，KM！ "));
         let mut matcher = Remap::with_plugin(None, 0, false);
         assert!(matches!(matcher.on_event(&cfg.table, 0x77, false, 0, false, || 0), Decision::Run { fire: true, .. }));
-        let command = PluginCommand::parse(action).unwrap();
+        let (plugin, key) = plugin_parts(parse_binding(action).unwrap()).unwrap();
+        let command = PluginCommand { plugin: plugin.into(), key: key.into() };
         assert!(command.invoke(&cfg, 0));
         assert_eq!(std::fs::read_to_string(&output).unwrap(), " 你好，KM！ ");
         cfg.plugins.set_enabled("demo.echo", false);

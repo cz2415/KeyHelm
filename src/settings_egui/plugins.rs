@@ -26,6 +26,7 @@ pub(super) struct Editor {
     label_style: Option<label_style::Editor>,
     confirm: Option<Source>,
     job: Option<Receiver<Result<Completion, String>>>,
+    pending_uninstall: Option<String>,
     status: String,
     error: bool,
 }
@@ -53,6 +54,14 @@ impl Editor {
     /// 目录读缓存并后台刷新，插件安装、卸载也交给后台工作线程。
     pub(super) fn ui(&mut self, ui: &mut Ui, cfg: &Config, en: bool) -> Option<Config> {
         let mut change = self.poll(cfg, en);
+        if let Some(id) = self.pending_uninstall.clone() {
+            if self.job.is_none() && !cfg.plugins.active(&id) {
+                self.pending_uninstall = None;
+                self.start(en, move || {
+                    plugin_package::uninstall(&id).map(|()| Completion::Removed)
+                });
+            }
+        }
         if self.catalog.is_none() {
             self.catalog = Some(Catalog::cached_or_bundled());
         }
@@ -506,9 +515,14 @@ impl Editor {
         }
         if remove {
             let id = id.clone();
-            self.start(en, move || {
-                plugin_package::uninstall(&id).map(|()| Completion::Removed)
-            });
+            // 先提交停用配置。宿主收到配置后会销毁运行时状态并释放 DLL，
+            // 下一帧再启动卸载任务，避免在 DLL 仍被映射时删除安装槽。
+            let mut next = current_config(cfg);
+            next.plugins.set_enabled(&id, false);
+            if let Some(saved) = self.save_config(next.with_installed_plugins(), en) {
+                self.pending_uninstall = Some(id);
+                return Some(saved);
+            }
         }
         if id == "screen_search" {
             // 标签外观只由屏幕标签插件管理，沿用已安装的早期版本配置。
@@ -680,20 +694,17 @@ fn market_status(cfg: &Config, entry: &Entry, en: bool) -> &'static str {
         }
         (Some(_), _) => tr(en, "已安装", "Installed"),
         (None, Some(_)) => tr(en, "可安装", "Available"),
-        (None, None) => tr(en, "需要更新 KeyHelm", "Requires a newer KeyHelm"),
+        (None, None) => tr(en, "没有兼容版本", "No compatible release"),
     }
 }
 
-/// 兼容早期屏幕标签安装包的同版本九宫格升级。
+/// 已安装的插件仅在商店提供更高版本时可更新。
 fn can_install(entry: &Entry, cfg: &Config, release: &Release) -> bool {
     let Some(plugin) = cfg.plugins.definition(&entry.id) else {
         return true;
     };
     !plugin_host::update_pending(&entry.id)
-        && (plugin_catalog::newer_version(&release.version, &plugin.version)
-            || (entry.id == "screen_search"
-                && release.version == plugin.version
-                && !plugin.commands.iter().any(|command| command.key == "grid")))
+        && plugin_catalog::newer_version(&release.version, &plugin.version)
 }
 
 #[cfg(test)]
@@ -705,6 +716,7 @@ mod tests {
         let cfg = Config::default();
         let entries = [
             ("app_search", "Application Search"),
+            ("file_search", "File Search"),
             ("screen_search", "Screen Labels"),
             ("mouse", "Keyboard Mouse"),
             ("remap", "Advanced Remapping"),

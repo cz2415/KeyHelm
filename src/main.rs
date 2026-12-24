@@ -14,6 +14,8 @@ mod hook;
 mod input;
 mod keys;
 mod launcher;
+mod home_plugins;
+mod pinned_apps;
 mod logic;
 mod main_push;
 mod overlay;
@@ -59,7 +61,7 @@ KeyHelm - keyboard-driven desktop controls for Windows
 options
   --budget MS      max time for one scan (default 500)
 
-settings live in %APPDATA%\\KeyHelm\\KeyHelm.ini.
+settings live in %APPDATA%\\KeyHelm\\KeyHelm.toml.
 Edit the keys, mouse speed, label style, language and mappings in the settings window or by hand.
 
 emergency exit from any mode: Esc, or hold Ctrl+Alt (every key is passed through).";
@@ -221,7 +223,7 @@ fn resident(budget: Duration, action: LaunchAction) {
     // 加载当前用户的设置，缺少文件时生成默认值。
     let cfg = std::sync::Arc::new(config::Config::load());
     for e in &cfg.errors {
-        diag::say(format!("KeyHelm.ini: {e} (这一条先不用)"));
+        diag::say(format!("KeyHelm.toml: {e}"));
     }
     shared.set_config(cfg.clone());
     let tx = shared.resident_queue();

@@ -30,7 +30,7 @@ $targetDir = if ($TargetDir) {
 }
 $releaseDir = Join-Path $targetDir 'release'
 $packagesDir = Join-Path $releaseDir 'plugins'
-$officialIds = @('app_search', 'screen_search', 'mouse', 'remap')
+$officialIds = @('app_search', 'file_search', 'screen_search', 'mouse', 'remap', 'pinned_apps')
 $retiredOfficialIds = @('grid')
 
 function Add-PluginEntry {
@@ -75,7 +75,7 @@ function Write-PluginZip {
     try {
         $archive = [IO.Compression.ZipArchive]::new($file, [IO.Compression.ZipArchiveMode]::Create, $true)
         try {
-            Add-PluginEntry -Archive $archive -Name 'manifest.ini' -Bytes $manifestBytes
+            Add-PluginEntry -Archive $archive -Name 'manifest.toml' -Bytes $manifestBytes
             Add-PluginEntry -Archive $archive -Name 'plugin.dll' -Bytes $libraryBytes
             if ($SigningKey) {
                 $signatureBytes = Get-PluginSignature -Key $SigningKey -Manifest $manifestBytes -Library $libraryBytes
@@ -289,6 +289,9 @@ try {
     }
     if ($PSCmdlet.ParameterSetName -eq 'Plugin') {
         $manifest = (Resolve-Path -LiteralPath $PluginManifest).ProviderPath
+        if ([IO.Path]::GetExtension($manifest) -ne '.toml') {
+            throw "-PluginManifest must point to a TOML file, for example 'manifest.toml'."
+        }
         $library = (Resolve-Path -LiteralPath $PluginDll).ProviderPath
         $destination = [IO.Path]::GetFullPath($PackageZip, (Get-Location).ProviderPath)
         if ([IO.Path]::GetExtension($destination) -ne '.zip') {
@@ -301,15 +304,22 @@ try {
     } else {
         Invoke-CargoRelease -PublicKey $publicKey
         foreach ($id in $officialIds) {
-            $manifest = Join-Path $repoRoot "src/plugins/$id/manifest.ini"
+            $manifest = Join-Path $repoRoot "src/plugins/$id/manifest.toml"
             $library = Join-Path $releaseDir "keyhelm_plugin_$id.dll"
-            $manifestText = [IO.File]::ReadAllText($manifest)
-            $idLine = [regex]::Match($manifestText, '(?m)^\s*id\s*=\s*([a-z_]+)[ \t\r]*$')
-            $versionLine = [regex]::Match($manifestText, '(?m)^\s*version\s*=\s*([0-9]+\.[0-9]+\.[0-9]+)[ \t\r]*$')
-            if (-not $idLine.Success -or $idLine.Groups[1].Value -cne $id -or -not $versionLine.Success) {
-                throw "Invalid release manifest for $id."
+            if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+                throw "Missing plugin manifest '$manifest'."
             }
-            $version = $versionLine.Groups[1].Value
+            # 只读取官方清单的顶层发布元数据，避免把设置表中的同名字段当成版本号。
+            $header = ([IO.File]::ReadAllText($manifest) -split '(?m)^[ \t]*\[', 2)[0]
+            $idLine = [regex]::Match($header, '(?m)^[ \t]*id[ \t]*=[ \t]*(?<quote>["''])(?<id>[a-z_]+)\k<quote>[ \t]*(?:#[^\r\n]*)?\r?$')
+            $versionLine = [regex]::Match($header, '(?m)^[ \t]*version[ \t]*=[ \t]*(?<quote>["''])(?<version>[0-9]+\.[0-9]+\.[0-9]+)\k<quote>[ \t]*(?:#[^\r\n]*)?\r?$')
+            if ($idLine.Groups['id'].Value -cne $id) {
+                throw "Expected a top-level TOML string id = '$id' in '$manifest'."
+            }
+            if (-not $versionLine.Success) {
+                throw "Expected a top-level quoted version in X.Y.Z form in '$manifest'."
+            }
+            $version = $versionLine.Groups['version'].Value
             $destination = Join-Path $packagesDir "$id-$version-windows-x64.zip"
             Add-StagedPluginZip -Staged $staged -Destination $destination -Manifest $manifest -Library $library -SigningKey $signingKey
         }

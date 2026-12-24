@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
 
-use crate::plugin_definition::{self, valid_id, Definition, MAX_MANIFEST};
+use crate::plugin_definition::{self, valid_id, Definition, MANIFEST_FILE, MAX_MANIFEST};
 pub(crate) use crate::plugin_definition::valid_version;
 
 #[path = "plugin_package/signature.rs"]
@@ -56,27 +56,19 @@ pub(crate) fn install(source: Source) -> Result<Installed, String> {
     install_bundle(&root()?, &package, expected)
 }
 
-/// 读取指定的 manifest.ini。调用方在加载代码前另行验证签名。
+/// 读取指定的 TOML 清单。调用方在加载代码前另行验证签名。
 pub(crate) fn read_definition(path: &Path) -> Option<Definition> {
     let bytes = read_limited(path, MAX_MANIFEST).ok()?;
     plugin_definition::parse(&bytes).ok()
 }
 
-/// 从受限安装槽提取包版本。只有合并后的屏幕标签允许 `-grid` 槽。
+/// 安装槽必须是插件的三段版本号。
 pub(crate) fn slot_version<'a>(id: &str, slot: &'a str) -> Option<&'a str> {
-    if !valid_id(id) {
-        return None;
-    }
-    let version = if id == "screen_search" {
-        slot.strip_suffix("-grid").unwrap_or(slot)
-    } else {
-        slot
-    };
-    valid_version(version).then_some(version)
+    (valid_id(id) && valid_version(slot)).then_some(slot)
 }
 
 /// 根据清单识别屏幕标签附带的九宫格入口。
-fn merged_screen(definition: &Definition) -> bool {
+pub(crate) fn declares_grid(definition: &Definition) -> bool {
     definition.id == "screen_search"
         && definition
             .commands
@@ -87,13 +79,12 @@ fn merged_screen(definition: &Definition) -> bool {
 /// 校验清单和安装槽的对应关系。发行版还需要复验清单和 DLL 的签名。
 pub(crate) fn trusted_installed(directory: &Path) -> bool {
     (|| {
-        let manifest = read_limited(&directory.join("manifest.ini"), MAX_MANIFEST).ok()?;
+        let manifest = read_limited(&directory.join(MANIFEST_FILE), MAX_MANIFEST).ok()?;
         let metadata = plugin_definition::parse(&manifest).ok()?;
         let slot = directory.file_name()?.to_str()?;
         let version = slot_version(&metadata.id, slot)?;
         if version != metadata.version
             || directory.parent()?.file_name()?.to_str()? != metadata.id
-            || (slot != version) != merged_screen(&metadata)
         {
             return None;
         }
@@ -114,6 +105,21 @@ pub(crate) fn uninstall(id: &str) -> Result<(), String> {
         return Err("Unsupported plugin ID.".into());
     }
     uninstall_at(&root()?.join(id), id).map_err(|error| error.to_string())
+}
+
+const REMOVE_PENDING: &str = ".remove-pending";
+
+/// 启动时重试上次因 DLL 占用而未完成的卸载。
+pub(crate) fn cleanup_pending() {
+    let Ok(root) = root() else { return };
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
+        if !ordinary_directory(&metadata) || !path.join(REMOVE_PENDING).is_file() { continue; }
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        let _ = uninstall_at(&path, &id);
+    }
 }
 
 /// 卸载只清理安装器拥有的固定文件，并跳过重解析点和占用中的二进制。
@@ -137,6 +143,7 @@ fn uninstall_at(plugin: &Path, id: &str) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error),
     }
+    let mut pending = false;
     if let Ok(entries) = fs::read_dir(plugin) {
         for entry in entries.flatten() {
             if entry
@@ -153,14 +160,27 @@ fn uninstall_at(plugin: &Path, id: &str) -> io::Result<()> {
             match fs::remove_file(directory.join("plugin.dll")) {
                 Ok(()) => (),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(_) => continue,
+                Err(_) => {
+                    pending = true;
+                    continue;
+                }
             }
-            let _ = fs::remove_file(directory.join("manifest.ini"));
-            let _ = fs::remove_file(directory.join("signature.bin"));
-            let _ = fs::remove_dir(directory);
+            if fs::remove_file(directory.join(MANIFEST_FILE))
+                .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
+            { pending = true; }
+            if fs::remove_file(directory.join("signature.bin"))
+                .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
+            { pending = true; }
+            if fs::remove_dir(directory).is_err() { pending = true; }
         }
     }
-    let _ = fs::remove_dir(plugin);
+    if pending {
+        // 当前进程仍映射 DLL 时无法删除，下一次启动会先处理这个标记。
+        let _ = write_new(&plugin.join(REMOVE_PENDING), b"pending\n");
+    } else {
+        let _ = fs::remove_file(plugin.join(REMOVE_PENDING));
+        let _ = fs::remove_dir(plugin);
+    }
     Ok(())
 }
 
@@ -222,7 +242,7 @@ impl<'a> Bundle<'a> {
         for range in &mut *ranges {
             let (entry, remainder) = ZipEntry::read(directory, bytes.get(..central)?)?;
             let slot = match entry.name {
-                b"manifest.ini" => &mut entries[0],
+                name if name == MANIFEST_FILE.as_bytes() => &mut entries[0],
                 b"plugin.dll" => &mut entries[1],
                 b"signature.bin" if entry.data.len() == signature::LENGTH => &mut entries[2],
                 _ => return None,
@@ -436,16 +456,18 @@ fn is_plugin_dll(bytes: &[u8], definition: &Definition) -> bool {
         let id = definition.id.as_str();
         let entry: Option<&[u8]> = match id {
             "app_search" => Some(b"keyhelm_search_v1"),
+            "file_search" => Some(b"keyhelm_search_v1"),
             "screen_search" => Some(b"keyhelm_scan_v1"),
             "mouse" => Some(b"keyhelm_mouse_v1"),
             "remap" => Some(b"keyhelm_remap_v1"),
+            keyhelm_plugin_api::pinned_apps::ID => keyhelm_plugin_api::pinned_apps::SYMBOL.strip_suffix(&[0]),
             _ => None,
         };
         image.has_export(address, length, b"keyhelm_plugin_v1")?;
         if let Some(entry) = entry {
             image.has_export(address, length, entry)?;
         }
-        // 命令能力和加载阶段使用同一份规则，PE 查询需要去掉末尾的零。
+        // 可选能力和加载阶段使用同一份规则，PE 查询需要去掉末尾的零。
         for name in definition.command_exports() {
             image.has_export(address, length, name.strip_suffix(&[0])?)?;
         }
@@ -453,7 +475,7 @@ fn is_plugin_dll(bytes: &[u8], definition: &Definition) -> bool {
             let exports_grid = image
                 .has_export(address, length, b"keyhelm_grid_v1")
                 .is_some();
-            if exports_grid != merged_screen(definition) {
+            if exports_grid != declares_grid(definition) {
                 return None;
             }
         }
@@ -519,7 +541,7 @@ impl Drop for Stage {
 
 /// 清除安装器自己创建的固定文件，不触碰同目录的其他数据。
 fn remove_bundle(directory: &Path) {
-    let _ = fs::remove_file(directory.join("manifest.ini"));
+    let _ = fs::remove_file(directory.join(MANIFEST_FILE));
     let _ = fs::remove_file(directory.join("plugin.dll"));
     let _ = fs::remove_file(directory.join("signature.bin"));
     let _ = fs::remove_dir(directory);
@@ -545,30 +567,24 @@ fn publish(root: &Path, metadata: &Definition, bundle: &Bundle<'_>) -> io::Resul
     let stage = Stage::create(&plugin)?;
     let staged_bundle = stage.0.join("bundle");
     fs::create_dir(&staged_bundle)?;
-    write_new(&staged_bundle.join("manifest.ini"), bundle.manifest)?;
+    write_new(&staged_bundle.join(MANIFEST_FILE), bundle.manifest)?;
     write_new(&staged_bundle.join("plugin.dll"), bundle.dll)?;
     let staged_signature = staged_bundle.join("signature.bin");
     if let Some(signature) = bundle.signature {
         write_new(&staged_signature, signature)?;
     }
-    // 合并版采用独立槽，可以在旧 0.1.0 DLL 正被映射时安装。
-    let slot = if merged_screen(metadata) {
-        format!("{}-grid", metadata.version)
-    } else {
-        metadata.version.clone()
-    };
     let staged_active = stage.0.join("active");
-    write_new(&staged_active, slot.as_bytes())?;
+    write_new(&staged_active, metadata.version.as_bytes())?;
 
     // 只在发布时串行，查询线程始终读取完整的旧指针或新指针。
     let _commit = COMMIT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let installed_slot = plugin.join(&slot);
+    let installed_slot = plugin.join(&metadata.version);
     let created = match fs::symlink_metadata(&installed_slot) {
         Ok(existing) => {
             if !ordinary_directory(&existing)
-                || read_limited(&installed_slot.join("manifest.ini"), MAX_MANIFEST)?
+                || read_limited(&installed_slot.join(MANIFEST_FILE), MAX_MANIFEST)?
                     != bundle.manifest
                 || read_package(&installed_slot.join("plugin.dll"))? != bundle.dll
             {
@@ -859,14 +875,14 @@ mod tests {
         local
     }
 
-    /// 生成屏幕标签测试包，可分别声明旧功能或合并后的九宫格。
-    fn pack(version: &str, dll: &[u8], merged: bool) -> Vec<u8> {
+    /// 生成可选声明九宫格能力的屏幕标签测试包。
+    fn pack(version: &str, dll: &[u8], grid: bool) -> Vec<u8> {
         let mut manifest =
-            format!("id = screen_search\nversion = {version}\nabi = 1\narch = x86_64\n");
-        if merged {
-            manifest.push_str("[command.grid]\nlabel_zh=九宫格\nlabel_en=Grid\n");
+            format!("id = 'screen_search'\nversion = '{version}'\nabi = 1\narch = 'x86_64'\n");
+        if grid {
+            manifest.push_str("[command.grid]\nlabel_zh = '九宫格'\nlabel_en = 'Grid'\n");
         }
-        zip_fixture(&[("manifest.ini", manifest.as_bytes()), ("plugin.dll", dll)])
+        zip_fixture(&[(MANIFEST_FILE, manifest.as_bytes()), ("plugin.dll", dll)])
     }
 
     #[test]
@@ -886,11 +902,44 @@ mod tests {
         assert!(Bundle::read(&bad_zip).is_none());
         assert!(Bundle::read(&package[..package.len() - 1]).is_none());
         assert!(
-            Bundle::read(&zip_fixture(&[("../evil.ini", b""), ("plugin.dll", &dll)])).is_none()
+            Bundle::read(&zip_fixture(&[("../manifest.toml", b""), ("plugin.dll", &dll)])).is_none()
+        );
+        assert!(
+            Bundle::read(&zip_fixture(&[("manifest.ini", bundle.manifest), ("plugin.dll", &dll)]))
+                .is_none()
         );
         assert!(
             Bundle::read(&zip_fixture(&[("plugin.dll", &dll), ("plugin.dll", &dll)])).is_none()
         );
+    }
+
+    /// 固定应用的独立安装包必须包含提供首页应用顺序的入口。
+    #[test]
+    fn pinned_apps_package_requires_its_provider_export() {
+        let manifest = include_bytes!("plugins/pinned_apps/manifest.toml");
+        let definition = plugin_definition::parse(manifest).unwrap();
+        let entry = keyhelm_plugin_api::pinned_apps::SYMBOL.strip_suffix(&[0]).unwrap();
+        assert!(!is_plugin_dll(&dll_fixture(&[]), &definition));
+        assert!(is_plugin_dll(&dll_fixture(&[entry]), &definition));
+    }
+
+    /// 首页能力需要专用入口，只有首页能力的插件可沿用普通安装流程。
+    #[test]
+    fn home_provider_package_requires_its_declared_export() {
+        let stage = Stage::create(&std::env::temp_dir()).unwrap();
+        let manifest = include_bytes!("../examples/home-starter/manifest.toml");
+        let pack = |exports: &[&[u8]]| {
+            let dll = dll_fixture(exports);
+            zip_fixture(&[(MANIFEST_FILE, manifest), ("plugin.dll", &dll)])
+        };
+        let export = keyhelm_plugin_api::home::SYMBOL.strip_suffix(&[0]).unwrap();
+        assert!(install_at(&stage.0, &pack(&[])).is_err());
+        let installed = install_at(&stage.0, &pack(&[export])).unwrap();
+        assert_eq!(installed.id, "demo.home");
+        let manifest = stage.0.join(&installed.id).join(&installed.version).join(MANIFEST_FILE);
+        let definition = read_definition(&manifest).unwrap();
+        assert!(definition.home);
+        assert!(definition.commands.is_empty());
     }
 
     #[test]
@@ -908,16 +957,16 @@ mod tests {
         let stage = Stage::create(&std::env::temp_dir()).unwrap();
         let root = &stage.0;
         let dll = dll_fixture(&[]);
-        let manifest = b"id=vendor.example\nversion=1.0.0\nabi=1\narch=x86_64\n\
-            [command.show]\nlabel_zh=Show\nlabel_en=Show\n";
+        let manifest = b"id = 'vendor.example'\nversion = '1.0.0'\nabi = 1\narch = 'x86_64'\n\
+            [command.show]\nlabel_zh = 'Show'\nlabel_en = 'Show'\n";
         let third_party =
-            |dll: &[u8]| zip_fixture(&[("manifest.ini", manifest), ("plugin.dll", dll)]);
+            |dll: &[u8]| zip_fixture(&[(MANIFEST_FILE, manifest), ("plugin.dll", dll)]);
         assert!(install_at(root, &third_party(&dll)).is_err());
         let dll = dll_fixture(&[b"keyhelm_command_v1"]);
         let installed = install_at(root, &third_party(&dll)).unwrap();
         assert_eq!(installed.id, "vendor.example");
         let plugin = root.join(&installed.id);
-        let path = plugin.join(&installed.version).join("manifest.ini");
+        let path = plugin.join(&installed.version).join(MANIFEST_FILE);
         let definition = read_definition(&path).unwrap();
         assert_eq!(definition.commands[0].key, "show");
         fs::write(&path, vec![b' '; MAX_MANIFEST + 1]).unwrap();
@@ -929,11 +978,11 @@ mod tests {
     #[test]
     fn main_push_and_panel_install_require_only_the_declared_command_exports() {
         let stage = Stage::create(&std::env::temp_dir()).unwrap();
-        let manifest = b"id=demo.dynamic\nversion=1.0.0\nabi=1\narch=x86_64\n\
-            [command.find]\nlabel_zh=Find\nlabel_en=Find\nmain_push=true\npanel=true\n";
+        let manifest = b"id = 'demo.dynamic'\nversion = '1.0.0'\nabi = 1\narch = 'x86_64'\n\
+            [command.find]\nlabel_zh = 'Find'\nlabel_en = 'Find'\nmain_push = true\npanel = true\n";
         let package = |exports: &[&[u8]]| {
             let dll = dll_fixture(exports);
-            zip_fixture(&[("manifest.ini", manifest), ("plugin.dll", &dll)])
+            zip_fixture(&[(MANIFEST_FILE, manifest), ("plugin.dll", &dll)])
         };
         let push = b"keyhelm_main_push_v1".as_slice();
         let panel = b"keyhelm_panel_v1".as_slice();
@@ -976,30 +1025,20 @@ mod tests {
     }
 
     #[test]
-    fn merged_screen_keeps_the_old_slot_while_its_dll_is_in_use() {
+    fn plugin_update_keeps_the_previous_version_while_its_dll_is_in_use() {
         let stage = Stage::create(&std::env::temp_dir()).unwrap();
         let root = &stage.0;
         let old = dll_fixture(&[SCAN_ENTRY]);
-        let merged = dll_fixture(&[SCAN_ENTRY, GRID_ENTRY]);
+        let new = dll_fixture(&[SCAN_ENTRY, GRID_ENTRY]);
         let old_package = pack("0.1.0", &old, false);
-        let merged_package = pack("0.1.0", &merged, true);
-        let retired_grid = zip_fixture(&[
-            (
-                "manifest.ini",
-                b"id=grid\nversion=0.1.0\nabi=1\narch=x86_64\n",
-            ),
-            ("plugin.dll", &dll_fixture(&[GRID_ENTRY])),
-        ]);
-        assert!(install_at(root, &retired_grid)
-            .unwrap_err()
-            .contains("Install screen_search"));
+        let new_package = pack("0.1.1", &new, true);
         assert!(install_at(root, &pack("0.1.0", &old, true)).is_err());
-        assert!(install_at(root, &pack("0.1.0", &merged, false)).is_err());
+        assert!(install_at(root, &pack("0.1.0", &new, false)).is_err());
 
         let id = "screen_search";
         let plugin = root.join(id);
         let old_slot = plugin.join("0.1.0");
-        let new_slot = plugin.join("0.1.0-grid");
+        let new_slot = plugin.join("0.1.1");
         let active = plugin.join("active");
         assert_eq!(install_at(root, &old_package).unwrap().version, "0.1.0");
         assert_eq!(fs::read_to_string(&active).unwrap(), "0.1.0");
@@ -1008,10 +1047,10 @@ mod tests {
             .share_mode(1)
             .open(old_slot.join("plugin.dll"))
             .unwrap();
-        assert_eq!(install_at(root, &merged_package).unwrap().version, "0.1.0");
-        assert_eq!(fs::read_to_string(&active).unwrap(), "0.1.0-grid");
+        assert_eq!(install_at(root, &new_package).unwrap().version, "0.1.1");
+        assert_eq!(fs::read_to_string(&active).unwrap(), "0.1.1");
         assert_eq!(fs::read(old_slot.join("plugin.dll")).unwrap(), old);
-        assert_eq!(fs::read(new_slot.join("plugin.dll")).unwrap(), merged);
+        assert_eq!(fs::read(new_slot.join("plugin.dll")).unwrap(), new);
         assert!(trusted_installed(&old_slot));
         assert!(trusted_installed(&new_slot));
 
@@ -1019,8 +1058,8 @@ mod tests {
         assert!(old_slot.exists());
         assert!(!new_slot.exists());
         assert!(!active.exists());
-        assert_eq!(install_at(root, &merged_package).unwrap().version, "0.1.0");
-        assert_eq!(fs::read_to_string(&active).unwrap(), "0.1.0-grid");
+        assert_eq!(install_at(root, &new_package).unwrap().version, "0.1.1");
+        assert_eq!(fs::read_to_string(&active).unwrap(), "0.1.1");
         assert!(old_slot.exists());
         drop(lock);
         uninstall_at(&plugin, id).unwrap();
@@ -1028,12 +1067,10 @@ mod tests {
     }
 
     #[test]
-    fn install_slot_suffix_is_reserved_for_merged_screen() {
+    fn install_slot_requires_a_valid_plugin_id_and_three_part_version() {
         assert_eq!(slot_version("screen_search", "0.1.0"), Some("0.1.0"));
-        assert_eq!(slot_version("screen_search", "0.1.0-grid"), Some("0.1.0"));
-        assert_eq!(slot_version("mouse", "0.1.0-grid"), None);
-        assert_eq!(slot_version("screen_search", "0.1.0-grid-grid"), None);
-        assert_eq!(slot_version("screen_search", "../0.1.0-grid"), None);
+        assert_eq!(slot_version("screen_search", "0.1.0-grid"), None);
+        assert_eq!(slot_version("screen_search", "../0.1.0"), None);
         assert_eq!(slot_version("grid", "0.1.0"), None);
     }
 

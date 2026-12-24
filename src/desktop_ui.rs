@@ -16,8 +16,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    SendMessageTimeoutW, SetForegroundWindow, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
+    FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    IsWindow, SendMessageTimeoutW, SetForegroundWindow, MSG, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    WM_NULL,
 };
 use winit::platform::windows::EventLoopBuilderExtWindows;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -26,6 +27,7 @@ use crate::app::Shared;
 use crate::config::{Config, Theme};
 use crate::keys::{self, tr};
 use crate::launcher::{Action, Launcher};
+use crate::pinned_apps::PinnedApp;
 use crate::plugin_panel::{Panel, PanelOutcome};
 use crate::settings_egui::{app_visuals, SettingsUi};
 use crate::util::Hw;
@@ -35,6 +37,7 @@ mod clipboard;
 
 static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
 static LAUNCHER_OPEN: AtomicBool = AtomicBool::new(false);
+static LAUNCHER_COMPOSING: AtomicBool = AtomicBool::new(false);
 static ROOT_HWND: AtomicIsize = AtomicIsize::new(0);
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -61,12 +64,6 @@ enum Request {
     Plugin(Arc<Config>, String, isize),
     Config(Arc<Config>),
     Stop,
-    /// 真机排除测试：给当前启动器塞几行占位结果。
-    #[cfg(test)]
-    Rows(usize),
-    /// 真机排除测试：收起启动器但保留界面线程。
-    #[cfg(test)]
-    CloseLauncher,
 }
 
 struct Connection {
@@ -118,9 +115,8 @@ impl Connection {
                                     return false;
                                 };
                                 crate::settings_egui::recording::window_message(msg)
-                                    || (LAUNCHER_OPEN.load(Relaxed)
-                                        && msg.hwnd.0 as isize == ROOT_HWND.load(Relaxed)
-                                        && is_root_foreground()
+                                    || (msg.hwnd.0 as isize == ROOT_HWND.load(Relaxed)
+                                        && launcher_open()
                                         && crate::hook::launcher_window_key(&window_keys, msg))
                             });
                         })),
@@ -431,6 +427,11 @@ pub(crate) fn launcher_open() -> bool {
     LAUNCHER_OPEN.load(Relaxed) && is_root_foreground()
 }
 
+/// 全局钩子在按键到达输入法之前，需要知道搜索框是否正处于组词状态。
+pub(crate) fn launcher_composing() -> bool {
+    LAUNCHER_COMPOSING.load(Relaxed) && launcher_open()
+}
+
 pub(crate) fn foreground() -> bool {
     #[cfg(test)]
     if let Some(state) = test_ui() {
@@ -443,12 +444,6 @@ pub(crate) fn foreground() -> bool {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
     pid == std::process::id()
-}
-
-/// 真机启动器测试等到系统把焦点交给根视口，再模拟组合键。
-#[cfg(test)]
-pub(crate) fn editor_active() -> bool {
-    launcher_open()
 }
 
 fn is_root_foreground() -> bool {
@@ -479,46 +474,6 @@ pub(crate) fn set_test_ui(state: Option<TestUi>) {
     TEST_UI.with(|slot| slot.set(state));
 }
 
-#[cfg(test)]
-static TEST_SELECTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
-
-#[cfg(test)]
-static TEST_INPUT: Mutex<String> = Mutex::new(String::new());
-
-#[cfg(test)]
-static TEST_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// 真机排除测试：界面线程每帧收到的输入法和按键事件，测试读取后清空。
-#[cfg(test)]
-pub(crate) fn test_events() -> Vec<String> {
-    std::mem::take(&mut *TEST_EVENTS.lock().unwrap())
-}
-
-/// 真机排除测试：往当前启动器再塞几行占位结果。
-#[cfg(test)]
-pub(crate) fn test_rows(rows: usize) {
-    if let Some(active) = CONNECTION.lock().unwrap().as_ref() {
-        active.send(Request::Rows(rows));
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn test_note(event: &str) {
-    TEST_EVENTS.lock().unwrap().push(event.to_owned());
-}
-
-/// 真机排除测试：界面线程每帧发布的启动器选中项，没有启动器时为 `usize::MAX`。
-#[cfg(test)]
-pub(crate) fn test_selected() -> usize {
-    TEST_SELECTED.load(Relaxed)
-}
-
-/// 真机排除测试：启动器输入框当前的文字。
-#[cfg(test)]
-pub(crate) fn test_input() -> String {
-    TEST_INPUT.lock().unwrap().clone()
-}
-
 /// 测试里取出钩子排队的启动器按键。
 #[cfg(test)]
 pub(crate) fn test_take_host_keys() -> Vec<Vec<keys::Step>> {
@@ -530,28 +485,6 @@ thread_local! {
     static TEST_MAPPED_KEYS: std::cell::RefCell<Vec<Vec<keys::Step>>> = const {
         std::cell::RefCell::new(Vec::new())
     };
-}
-
-/// 真机排除测试：用同一条界面线程唤出启动器（winit 每个进程只允许建一次事件循环），由 `test_close_launcher` 收起。
-#[cfg(test)]
-pub(crate) fn test_live_launcher(shared: Arc<Shared>, rows: usize) -> std::io::Result<()> {
-    let mut connection = CONNECTION.lock().unwrap();
-    if connection.as_ref().is_none_or(|active| active.thread.is_finished()) {
-        *connection = Some(Connection::start(shared.clone())?);
-    }
-    let active = connection.as_ref().unwrap();
-    let cfg = shared.cfg.lock().unwrap().clone();
-    active.send(Request::Launcher(cfg, unsafe { GetForegroundWindow() }.0 as isize));
-    active.send(Request::Rows(rows));
-    Ok(())
-}
-
-/// 真机排除测试：收起启动器，界面线程留着等下一次唤出。
-#[cfg(test)]
-pub(crate) fn test_close_launcher() {
-    if let Some(active) = CONNECTION.lock().unwrap().as_ref() {
-        active.send(Request::CloseLauncher);
-    }
 }
 
 /// 退出时等界面事件循环完成，避免 Release EXE 仍占用在磁盘上。
@@ -670,6 +603,7 @@ impl Desktop {
             self.root_visible = false;
             self.root_seen_focus = false;
             LAUNCHER_OPEN.store(false, Relaxed);
+            LAUNCHER_COMPOSING.store(false, Relaxed);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         dwm_flag(root_window(), DWMWA_CLOAK, true);
@@ -726,7 +660,7 @@ impl Desktop {
         let previous = self.launcher.take().map(|launcher| launcher.previous);
         self.hide_root(ctx);
         if previous.is_some() {
-            crate::hook::release_launcher_window_keys(&self.shared);
+            crate::hook::release_launcher_keys(&self.shared);
         }
         if restore {
             if let Some(previous) = previous {
@@ -777,11 +711,72 @@ impl Desktop {
                 });
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
+            Action::SetPinned(app, pinned) => self.set_pinned(ctx, app, pinned),
+            Action::ManagePins => {
+                self.close_launcher(ctx, false);
+                self.open_settings(ctx, false);
+                if let Some(settings) = &mut self.settings {
+                    settings.show_pinned_apps();
+                }
+            }
         }
+    }
+
+    /// 以磁盘最新设置为基础提交单项变更，避免把其他设置或已有固定项覆盖掉。
+    fn set_pinned(&mut self, ctx: &Context, app: PinnedApp, pinned: bool) {
+        use keyhelm_plugin_api::pinned_apps::ID;
+        if !self.cfg.plugins.pinned_apps_enabled() {
+            return;
+        }
+        let en = self.cfg.is_en();
+        let saved = self.cfg.read_for_pin_change().and_then(|mut current| {
+            if !current.plugins.requested(ID) {
+                return Err(std::io::Error::other("Pinned items is disabled"));
+            }
+            let exists = current.pinned_apps.iter().any(|item| item.path_eq(&app.path));
+            if exists != pinned {
+                if pinned {
+                    if !current.add_pinned_app(app) {
+                        return Ok(None);
+                    }
+                } else {
+                    current.remove_pinned_app(&app.path);
+                }
+                current.save()?;
+            }
+            Ok(Some(current.pinned_apps))
+        });
+        let note = match saved {
+            Ok(Some(items)) => {
+                // 即时更新界面，钩子线程继续走原有的配置重载入口。
+                Arc::make_mut(&mut self.cfg).pinned_apps = items;
+                if let Some(settings) = &mut self.settings {
+                    settings.apply_config(&self.cfg);
+                }
+                crate::hook::request_reload_plugins();
+                if pinned {
+                    tr(en, "已固定到启动器", "Pinned to launcher")
+                } else {
+                    tr(en, "已取消固定", "Unpinned")
+                }
+            }
+            Ok(None) => tr(en, "固定项目已达到上限", "Pinned items limit reached"),
+            Err(error) => {
+                crate::diag::say(format!("Could not save pinned items: {error}"));
+                tr(en, "无法保存固定项目", "Could not save pinned items")
+            }
+        };
+        if let Some(launcher) = &mut self.launcher {
+            launcher.apply_pins(&self.cfg, note);
+        }
+        ctx.request_repaint_of(ViewportId::ROOT);
     }
 
     /// 配置更新时重查可用插件。停用插件立即关闭其工作区。
     fn apply_config(&mut self, ctx: &Context, cfg: Arc<Config>) {
+        if *self.cfg == *cfg {
+            return;
+        }
         let providers_changed = self.cfg.plugins.search_changed(&cfg.plugins);
         if let Some(panel) = &self.panel {
             if !panel.panel.available(&cfg) {
@@ -855,15 +850,6 @@ impl Desktop {
                     }
                 }
                 Request::Config(cfg) => self.apply_config(ctx, cfg),
-                #[cfg(test)]
-                Request::Rows(rows) => {
-                    if let Some(launcher) = &mut self.launcher {
-                        launcher.debug_fill(rows, self.cfg.is_en());
-                        ctx.request_repaint();
-                    }
-                }
-                #[cfg(test)]
-                Request::CloseLauncher => self.close_launcher(ctx, false),
                 Request::Stop => {
                     self.stopping = true;
                     self.launcher = None;
@@ -885,13 +871,6 @@ impl Desktop {
             // Close 要到下一帧才生效，隐藏的窗口自己不会再来一帧。
             ctx.request_repaint();
         }
-    }
-
-    /// 供真机排除测试读取选中项和输入框文字。
-    #[cfg(test)]
-    fn test_publish(&self) {
-        TEST_SELECTED.store(self.launcher.as_ref().map_or(usize::MAX, Launcher::selected), Relaxed);
-        *TEST_INPUT.lock().unwrap() = self.launcher.as_ref().map_or(String::new(), Launcher::text);
     }
 
     /// 设置是独立的宿主窗口，并与启动器共用同一个 egui 上下文。
@@ -1121,8 +1100,6 @@ impl eframe::App for Desktop {
             self.close_launcher(ctx, true);
         }
         self.close_when_idle(ctx);
-        #[cfg(test)]
-        self.test_publish();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1166,6 +1143,7 @@ impl eframe::App for Desktop {
             let hosted = self.panel.as_mut().filter(|hosted| !hosted.detached);
             let response = egui::Frame::NONE.show(ui, |ui| match hosted {
                 Some(hosted) => {
+                    LAUNCHER_COMPOSING.store(false, Relaxed);
                     panel_action = egui::Frame::central_panel(ui.style())
                         .show(ui, |ui| {
                             draw_panel(ui, &mut hosted.panel, false, self.cfg.is_en())
@@ -1175,6 +1153,7 @@ impl eframe::App for Desktop {
                 None => {
                     if let Some(launcher) = &mut self.launcher {
                         action = launcher.ui(ui, &self.cfg, &self.injected);
+                        LAUNCHER_COMPOSING.store(launcher.composing(), Relaxed);
                     }
                 }
             });
@@ -1245,20 +1224,11 @@ impl eframe::App for Desktop {
             ctx.request_repaint();
         }
         self.close_when_idle(&ctx);
-        #[cfg(test)]
-        self.test_publish();
     }
 
     /// 根视口保留在帧输入开始时注入，让启动器能区分映射和原生输入法按键。
-    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, _ctx: &Context, raw_input: &mut egui::RawInput) {
         if raw_input.viewport_id == ViewportId::ROOT {
-            if let Some(launcher) = &mut self.launcher {
-                let search_visible = self.panel.as_ref().is_none_or(|panel| panel.detached);
-                let space_is_leader =
-                    self.cfg.leader == Some(0x20) && self.cfg.plugins.requested("remap");
-                // 先处理原生空格。映射动作已经是完整的键序列，直接交给输入框。
-                launcher.filter_space_input(ctx, raw_input, search_visible && space_is_leader);
-            }
             self.injected.clear();
             append_mapped_keys(
                 ROOT_HWND.load(Relaxed),

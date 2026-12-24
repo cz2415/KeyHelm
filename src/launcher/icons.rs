@@ -25,7 +25,7 @@ const DISPLAY_SIZE: f32 = 18.0;
 const MAX_CACHED: usize = 32;
 
 /// 每个启动器会话最多缓存 32 个目标，包括查找失败的目标。
-pub(super) struct IconLoader {
+pub(crate) struct IconLoader {
     requests: mpsc::SyncSender<AppTarget>,
     updates: mpsc::Receiver<(AppTarget, Option<ColorImage>)>,
     busy: bool,
@@ -36,9 +36,17 @@ pub(super) struct IconLoader {
 impl IconLoader {
     /// 只有出现应用结果时才启动。每轮只提交一项，随后从当前结果继续。
     pub(super) fn update(slot: &mut Option<Self>, ctx: &Context, results: &[SearchResult]) {
-        let targets = || results.iter().filter_map(|row| row.command.icon_target());
+        Self::update_targets(slot, ctx, results.iter().filter_map(|row| row.command.icon_target()));
+    }
+
+    /// 首页和设置页也从同一队列按需取得文件图标。
+    pub(crate) fn update_targets<'a>(
+        slot: &mut Option<Self>,
+        ctx: &Context,
+        targets: impl Iterator<Item = &'a AppTarget> + Clone,
+    ) {
         if slot.is_none() {
-            if targets().next().is_none() {
+            if targets.clone().next().is_none() {
                 return;
             }
             *slot = Self::start(ctx);
@@ -50,7 +58,7 @@ impl IconLoader {
             Ok((target, image)) => {
                 loader.busy = false;
                 // 查询可能已经改变。只上传当前结果仍在使用的图标。
-                if targets().any(|candidate| candidate == &target) {
+                if targets.clone().any(|candidate| candidate == &target) {
                     if loader.cache.len() == MAX_CACHED {
                         loader.cache.pop_front();
                     }
@@ -65,7 +73,7 @@ impl IconLoader {
         }
         if !loader.busy {
             if let Some(target) =
-                targets().find(|target| !loader.cache.iter().any(|(key, _)| key == *target))
+                targets.clone().find(|target| !loader.cache.iter().any(|(key, _)| key == *target))
             {
                 loader.busy = loader.requests.try_send(target.clone()).is_ok();
             }
@@ -73,7 +81,7 @@ impl IconLoader {
     }
 
     /// 已加载图标和通用图标占位尺寸相同，图标到达时文字不会跳动。
-    pub(super) fn image_for(&self, target: &AppTarget) -> egui::Image<'static> {
+    pub(crate) fn image_for(&self, target: &AppTarget) -> egui::Image<'static> {
         let icon = self
             .cache
             .iter()

@@ -1,6 +1,6 @@
 //! 快捷键表单只保存按键序列或完整命令标识。
 
-use crate::commands::{self, PluginCommand};
+use crate::commands;
 use crate::keys::{self, Builtin, Step};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,13 +9,10 @@ pub enum Kind {
     Command,
 }
 
-/// 表单只展示标识。旧插件与内置模式的标识也统一成命令格式。
+/// 表单展示完整命令标识，单独的内置模式也用相应的命令标识展示。
 pub fn decode(action: &str, en: bool) -> (Kind, String) {
     if let Some(id) = commands::parse_binding(action) {
         return (Kind::Command, id.to_owned());
-    }
-    if let Some(command) = PluginCommand::parse(action) {
-        return (Kind::Command, format!("{}/{}", command.plugin, command.key));
     }
     if let Ok(steps) = keys::parse_action(action, en) {
         let id = match steps.as_slice() {

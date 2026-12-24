@@ -35,9 +35,13 @@ function Update-MarketplaceCatalog {
         $catalog = $content | ConvertFrom-Json -AsHashtable
         if ($catalog.schema -ne 1) { throw 'Unexpected marketplace catalog schema.' }
 
+        $entries = @($catalog.plugins)
+        if ($catalog.Contains('additional_plugins')) {
+            $entries += @($catalog.additional_plugins)
+        }
         $changed = $false
         foreach ($package in $Packages) {
-            $plugin = @($catalog.plugins | Where-Object { $_.id -ceq $package.id })
+            $plugin = @($entries | Where-Object { $_.id -ceq $package.id })
             if ($plugin.Count -ne 1) { throw "Expected one catalog entry for '$($package.id)'." }
             # 旧版本保留原有包地址和兼容范围，整套发行也不会用同版本 ZIP 覆盖它们。
             if (@($plugin[0].releases | Where-Object { $_.version -ceq $package.version }).Count -ne 0) { continue }

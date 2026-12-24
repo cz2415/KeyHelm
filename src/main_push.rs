@@ -228,7 +228,7 @@ unsafe extern "C" fn emit(context: *mut c_void, id: Utf8, title: Utf8, subtitle:
 }
 
 /// ABI 调用方保证切片寿命。拷贝前校验大小、UTF-8 和单行约束。
-unsafe fn result_text(value: &Utf8, max: usize) -> Option<&str> {
+pub(crate) unsafe fn result_text(value: &Utf8, max: usize) -> Option<&str> {
     if value.len > max {
         return None;
     }
@@ -264,7 +264,7 @@ struct Work<T, F, W> {
 }
 
 /// 复用 Windows 线程池，不为每个插件或窗口保留额外常驻线程。
-fn submit_job<T, F, W>(run: F, wake: W) -> Job<T>
+pub(crate) fn submit_job<T, F, W>(run: F, wake: W) -> Job<T>
 where
     T: Default + Send + 'static,
     F: FnOnce(&AtomicBool) -> T + Send + 'static,

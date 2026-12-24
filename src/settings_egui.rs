@@ -1,6 +1,7 @@
 //! KeyHelm 的 egui 设置。普通表单先编辑草稿，插件启停和插件字段独立保存。
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use egui::{
     ComboBox, DragValue, Frame, Key, Margin, Modifiers, RichText, ScrollArea, TextEdit, Ui,
@@ -13,8 +14,12 @@ use crate::plugins::remap;
 
 #[path = "settings_egui/commands.rs"]
 mod commands;
+#[path = "settings_egui/home.rs"]
+mod home;
 #[path = "settings_egui/look.rs"]
 mod look;
+#[path = "settings_egui/pinned_apps.rs"]
+mod pinned_apps;
 #[path = "settings_egui/plugins.rs"]
 mod plugins;
 #[path = "settings_egui/preview.rs"]
@@ -33,17 +38,30 @@ enum Page {
     Appearance,
     Plugins,
     Commands,
+    PinnedApps,
+    Home,
 }
 
-const PAGES: [Page; 5] = [
+const PAGES: [Page; 7] = [
     Page::General,
     Page::Appearance,
     Page::Shortcuts,
     Page::Plugins,
     Page::Commands,
+    Page::Home,
+    Page::PinnedApps,
 ];
 
 impl Page {
+    /// 侧栏和 Ctrl+Tab 使用同一份启用状态。
+    fn available(self, config: &Config) -> bool {
+        match self {
+            Self::Home => !config.home_sections().is_empty(),
+            Self::PinnedApps => config.plugins.pinned_apps_enabled(),
+            _ => true,
+        }
+    }
+
     fn label(self, en: bool) -> &'static str {
         match self {
             Self::Shortcuts => tr(en, "快捷键", "Shortcuts"),
@@ -51,6 +69,8 @@ impl Page {
             Self::Appearance => tr(en, "外观", "Appearance"),
             Self::Plugins => tr(en, "插件", "Plugins"),
             Self::Commands => tr(en, "命令", "Commands"),
+            Self::PinnedApps => crate::pinned_apps::label(en),
+            Self::Home => tr(en, "启动器首页", "Launcher home"),
         }
     }
 
@@ -61,6 +81,8 @@ impl Page {
             Self::Shortcuts => look::Icon::Shortcuts,
             Self::Plugins => look::Icon::Plugins,
             Self::Commands => look::Icon::Commands,
+            Self::PinnedApps => look::Icon::PinnedApps,
+            Self::Home => look::Icon::Home,
         }
     }
 }
@@ -148,9 +170,13 @@ pub(crate) struct SettingsUi {
     commands: commands::Editor,
     shortcuts: shortcuts::Editor,
     plugins: plugins::Editor,
+    pinned_apps: pinned_apps::Editor,
+    pins_conflict: bool,
+    home_conflict: bool,
     recording: Option<(RecordTarget, recording::Recording)>,
     recording_window: HWND,
     error: String,
+    saved_until: Option<Instant>,
     close_requested: bool,
     caption_theme: Option<Theme>,
 }
@@ -166,9 +192,13 @@ impl SettingsUi {
             commands: commands::Editor::default(),
             shortcuts: shortcuts::Editor::default(),
             plugins: plugins::Editor::default(),
+            pinned_apps: pinned_apps::Editor::default(),
+            pins_conflict: false,
+            home_conflict: false,
             recording: None,
             recording_window: HWND::default(),
             error: String::new(),
+            saved_until: None,
             close_requested: false,
             caption_theme: None,
         }
@@ -177,6 +207,11 @@ impl SettingsUi {
     /// 首次从程序入口打开空宿主时，直接显示插件市场。
     pub(crate) fn show_plugins(&mut self) {
         self.page = Page::Plugins;
+    }
+
+    /// 从启动器打开固定项目管理页，沿用切页时的草稿提交规则。
+    pub(crate) fn show_pinned_apps(&mut self) {
+        self.change_page(Page::PinnedApps);
     }
 
     /// 外部重载与插件即时保存都应保留常规设置和编辑中的命令草稿。
@@ -190,12 +225,32 @@ impl SettingsUi {
         if self.draft.theme == self.applied.theme {
             self.draft.theme = cfg.theme;
         }
+        self.sync_launcher_preferences(cfg);
         copy_label_style(&mut self.draft, cfg);
         self.draft.merge_plugin_preferences(cfg.clone());
         self.applied = cfg.clone();
+        if !self.page.available(cfg) {
+            self.change_page(Page::Plugins);
+        }
     }
 
-    /// 由视口宿主执行关闭，插件页即时保存时保持窗口打开。
+    /// 收到外部保存时，保留固定项和首页布局页中各自未保存的编辑。
+    fn sync_launcher_preferences(&mut self, cfg: &Config) {
+        sync_preference(
+            &mut self.draft.pinned_apps,
+            &mut self.applied.pinned_apps,
+            &cfg.pinned_apps,
+            &mut self.pins_conflict,
+        );
+        sync_preference(
+            &mut self.draft.home,
+            &mut self.applied.home,
+            &cfg.home,
+            &mut self.home_conflict,
+        );
+    }
+
+    /// 由视口宿主执行设置页的主动关闭。
     pub(crate) fn take_close_request(&mut self) -> bool {
         std::mem::take(&mut self.close_requested)
     }
@@ -216,20 +271,30 @@ impl SettingsUi {
             (save, new, backward, forward)
         });
         if shortcuts.2 || shortcuts.3 {
-            let position = PAGES
+            let pages: Vec<_> = PAGES
+                .into_iter()
+                .filter(|page| page.available(&self.applied))
+                .collect();
+            let position = pages
                 .iter()
                 .position(|&page| page == self.page)
                 .unwrap_or(0);
-            let step = if shortcuts.2 { PAGES.len() - 1 } else { 1 };
-            self.change_page(PAGES[(position + step) % PAGES.len()]);
+            let step = if shortcuts.2 { pages.len() - 1 } else { 1 };
+            self.change_page(pages[(position + step) % pages.len()]);
         }
         if shortcuts.1 {
-            if self.page == Page::Commands {
-                self.new_command();
-            } else if self.change_page(Page::Shortcuts) {
-                let leader = self.effective_leader();
-                if self.shortcuts.begin_new(&mut self.draft, leader) {
-                    self.recording = None;
+            match self.page {
+                Page::Commands => self.new_command(),
+                Page::PinnedApps => {
+                    self.pinned_apps.add(&mut self.draft, self.applied.is_en(), pinned_apps::Picker::File);
+                }
+                _ => {
+                    if self.change_page(Page::Shortcuts) {
+                        let leader = self.effective_leader();
+                        if self.shortcuts.begin_new(&mut self.draft, leader) {
+                            self.recording = None;
+                        }
+                    }
                 }
             }
         }
@@ -260,7 +325,11 @@ impl SettingsUi {
                             });
                     });
                 // 内容处理完这一帧的输入以后再保存，Ctrl+S 不会漏掉最后一次编辑。
-                changed |= save && self.save();
+                if save {
+                    changed |= self.save(Config::save);
+                    // 底栏已在本帧绘制，从根视口唤醒设置窗口以显示本次结果。
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
                 changed
             })
             .inner;
@@ -295,6 +364,9 @@ impl SettingsUi {
                 ui.label(RichText::new("KeyHelm").size(19.0).strong());
                 ui.add_space(13.0);
                 for page in PAGES {
+                    if !page.available(&self.applied) {
+                        continue;
+                    }
                     if look::nav_item(ui, page.label(en), page.icon(), self.page == page).clicked()
                     {
                         self.change_page(page);
@@ -320,7 +392,7 @@ impl SettingsUi {
                 ui.horizontal(|ui| {
                     let path = config::path_label();
                     if ui
-                        .link("KeyHelm.ini")
+                        .link("KeyHelm.toml")
                         .on_hover_text(format!(
                             "{}\n{path}",
                             tr(en, "点击复制配置路径", "Click to copy configuration path"),
@@ -342,6 +414,13 @@ impl SettingsUi {
                         {
                             self.recording = None;
                             self.close_requested = true;
+                        }
+                        if let Some(remaining) = self.saved_until
+                            .and_then(|until| until.checked_duration_since(Instant::now()))
+                            .filter(|remaining| !remaining.is_zero())
+                        {
+                            ui.label(tr(en, "已保存", "Settings saved"));
+                            ui.ctx().request_repaint_after_for(remaining, egui::ViewportId::ROOT);
                         }
                     });
                 });
@@ -383,12 +462,37 @@ impl SettingsUi {
                 }
             }
             Page::Commands => self.commands_ui(ui),
+            Page::Home => {
+                if self.home_conflict {
+                    ui.colored_label(ui.visuals().error_fg_color, home::conflict(en));
+                    if ui.button(tr(en, "载入保存的布局", "Reload saved layout")).clicked() {
+                        self.draft.home.clone_from(&self.applied.home);
+                        self.home_conflict = false;
+                        self.error.clear();
+                    }
+                }
+                home::editor(ui, &mut self.draft, en);
+            }
+            Page::PinnedApps => {
+                if self.pins_conflict {
+                    ui.colored_label(ui.visuals().error_fg_color, pinned_apps::conflict(en));
+                    if ui.button(tr(en, "载入已保存的列表", "Reload saved list")).clicked() {
+                        self.draft.pinned_apps.clone_from(&self.applied.pinned_apps);
+                        self.pins_conflict = false;
+                        self.error.clear();
+                    }
+                }
+                self.pinned_apps.ui(ui, &mut self.draft, en);
+            }
         }
         false
     }
 
     /// 离开编辑后提交完整的命令，快捷键草稿留给用户继续编辑。
     fn change_page(&mut self, page: Page) -> bool {
+        if !page.available(&self.applied) {
+            return false;
+        }
         if self.page != page && self.page == Page::Commands && !self.commit_command() {
             return false;
         }
@@ -401,6 +505,9 @@ impl SettingsUi {
             self.recording = None;
             if self.page == Page::Plugins {
                 self.plugins.leave();
+            }
+            if self.page == Page::PinnedApps {
+                self.pinned_apps.leave();
             }
             self.error.clear();
             self.page = page;
@@ -462,8 +569,9 @@ impl SettingsUi {
         }
     }
 
-    /// 各页数据完成校验后一次持久化；失败时保留输入供修正。
-    fn save(&mut self) -> bool {
+    /// 各页数据完成校验后一次持久化，成功后留在当前页并更新草稿基准。
+    fn save(&mut self, persist: impl FnOnce(&Config) -> std::io::Result<PathBuf>) -> bool {
+        self.saved_until = None;
         if !self.commit_command() {
             self.page = Page::Commands;
             return false;
@@ -499,14 +607,53 @@ impl SettingsUi {
             return false;
         }
         if let Some(current) = Config::read_existing() {
+            self.sync_launcher_preferences(&current);
+            cfg.pinned_apps.clone_from(&self.draft.pinned_apps);
+            cfg.home.clone_from(&self.draft.home);
             copy_label_style(&mut cfg, &current);
             cfg.merge_plugin_preferences(current);
         }
-        let cfg = cfg.with_installed_plugins();
-        match cfg.save() {
+        let mut cfg = cfg.with_installed_plugins();
+        let mut pending_pins = None;
+        let mut pending_home = None;
+        if self.home_conflict {
+            if Page::Home.available(&self.applied) {
+                self.change_page(Page::Home);
+                return false;
+            }
+            // 此时页面因所有提供者停用而隐藏，仍可保存其他设置。
+            pending_home = Some(std::mem::replace(&mut cfg.home, self.applied.home.clone()));
+        }
+        if self.pins_conflict {
+            if self.applied.plugins.pinned_apps_enabled() {
+                self.change_page(Page::PinnedApps);
+                return false;
+            }
+            // 插件停用后仍允许保存其他设置，冲突草稿留到下次启用时处理。
+            pending_pins = Some(std::mem::replace(
+                &mut cfg.pinned_apps,
+                self.applied.pinned_apps.clone(),
+            ));
+        }
+        if let Err(error) = pinned_apps::normalize(&mut cfg) {
+            if Page::PinnedApps.available(&self.applied) {
+                self.page = Page::PinnedApps;
+            }
+            self.error = error.into();
+            return false;
+        }
+        match persist(&cfg) {
             Ok(_) => {
                 self.recording = None;
-                self.close_requested = true;
+                self.draft.clone_from(&cfg);
+                if let Some(pending) = pending_pins {
+                    self.draft.pinned_apps = pending;
+                }
+                if let Some(pending) = pending_home {
+                    self.draft.home = pending;
+                }
+                self.applied = cfg;
+                self.saved_until = Some(Instant::now() + Duration::from_secs(3));
                 true
             }
             Err(error) => {
@@ -684,7 +831,7 @@ impl SettingsUi {
     }
 }
 
-/// 使用和 INI 相同的组合键规则，将专用 Leader 录制位还原为文本写法。
+/// 使用和配置文件相同的组合键规则，将专用 Leader 录制位还原为文本写法。
 fn recorded_chord(key: u16, mods: u16, leader: Option<u16>) -> String {
     let leader_main = leader == Some(key);
     keys::chord_text(&keys::Chord {
@@ -752,19 +899,39 @@ fn copy_label_style(target: &mut Config, source: &Config) {
     target.pad = source.pad;
 }
 
+/// 当前草稿未改或内容一致时接收最新值，其他并发编辑交给设置页处理。
+fn sync_preference<T: PartialEq + Clone>(draft: &mut T, applied: &mut T, current: &T, conflict: &mut bool) {
+    if *draft == *applied || *draft == *current {
+        draft.clone_from(current);
+        *conflict = false;
+    } else if *applied != *current {
+        *conflict = true;
+    }
+    applied.clone_from(current);
+}
+
 /// 借用 Windows 的标准文件选择器，应用设置控件本身由 egui 绘制。
 fn choose_file(filter: &str, title: &str) -> Option<PathBuf> {
+    choose_file_dialog(filter, title, false)
+}
+
+/// 固定项目需要保留 .lnk 本身，打开时才能沿用它的参数和工作目录。
+fn choose_file_dialog(filter: &str, title: &str, keep_shortcuts: bool) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-        OPENFILENAMEW,
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_NODEREFERENCELINKS,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     let filter: Vec<u16> = filter.encode_utf16().chain([0]).collect();
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let mut path = vec![0u16; 32768];
+    let mut flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if keep_shortcuts {
+        flags |= OFN_NODEREFERENCELINKS;
+    }
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: unsafe { GetForegroundWindow() },
@@ -773,7 +940,7 @@ fn choose_file(filter: &str, title: &str) -> Option<PathBuf> {
         nFilterIndex: 1,
         lpstrFile: PWSTR(path.as_mut_ptr()),
         nMaxFile: path.len() as u32,
-        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        Flags: flags,
         ..Default::default()
     };
     if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
@@ -787,6 +954,102 @@ fn choose_file(filter: &str, title: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pinned_apps::PinnedApp;
+
+    #[test]
+    fn saving_settings_keeps_the_current_page_open_for_more_edits() {
+        let mut settings = SettingsUi::new(Config::default());
+        settings.page = Page::Appearance;
+        settings.draft.theme = Theme::Dark;
+
+        // 检查交给保存入口的设置，不写入用户实际的 TOML 文件。
+        assert!(settings.save(|cfg| {
+            assert_eq!(cfg.theme, Theme::Dark);
+            Ok(PathBuf::new())
+        }));
+        assert!(settings.page == Page::Appearance);
+        assert!(!settings.take_close_request());
+        assert_eq!(settings.applied.theme, Theme::Dark);
+        assert!(settings.saved_until.is_some_and(|until| until > Instant::now()));
+
+        settings.draft.theme = Theme::Light;
+        assert!(settings.save(|cfg| {
+            assert_eq!(cfg.theme, Theme::Light);
+            Ok(PathBuf::new())
+        }));
+        assert!(settings.page == Page::Appearance);
+        assert!(!settings.take_close_request());
+
+        // 后一次保存失败时，底栏不能继续显示前一次的成功提示。
+        assert!(!settings.save(|_| Err(std::io::Error::other("write failed"))));
+        assert!(settings.saved_until.is_none());
+        assert!(settings.error.contains("write failed"));
+    }
+
+    /// 启用插件后才允许进入固定应用页，停用时回到插件管理。
+    #[test]
+    fn home_page_remains_available_when_its_only_section_is_hidden() {
+        let mut cfg = Config::default();
+        let mut settings = SettingsUi::new(cfg.clone());
+        assert!(settings.change_page(Page::Home));
+        cfg.set_home_section_visible("pinned_apps", false);
+        settings.apply_config(&cfg);
+        assert!(settings.page == Page::Home);
+        assert!(!settings.draft.home_sections()[0].visible);
+
+        cfg.plugins.set_enabled("pinned_apps", false);
+        settings.apply_config(&cfg);
+        assert!(settings.page == Page::Plugins);
+        assert!(!Page::Home.available(&cfg));
+    }
+
+    #[test]
+    fn home_preferences_keep_draft_when_an_external_edit_conflicts() {
+        let mut cfg = Config::default();
+        let mut settings = SettingsUi::new(cfg.clone());
+        settings.draft.set_home_section_visible("pinned_apps", false);
+        cfg.set_home_section_visible("fixture.recent", false);
+        settings.apply_config(&cfg);
+        assert!(settings.home_conflict);
+        assert_eq!(settings.applied.home, cfg.home);
+        assert!(!settings.draft.home_sections()[0].visible);
+    }
+
+    #[test]
+    fn pinned_apps_page_follows_the_plugins_activation() {
+        let mut cfg = Config::default();
+        let mut settings = SettingsUi::new(cfg.clone());
+        settings.show_pinned_apps();
+        assert!(settings.page == Page::PinnedApps);
+
+        cfg.plugins.set_enabled("pinned_apps", false);
+        settings.apply_config(&cfg);
+        assert!(settings.page == Page::Plugins);
+        assert!(!settings.change_page(Page::PinnedApps));
+    }
+
+    /// 启动器追加条目后同步未修改的设置草稿，冲突时保留双方数据。
+    #[test]
+    fn external_pin_changes_preserve_the_draft() {
+        let mut cfg = Config::default();
+        let first = PinnedApp::new("One", PathBuf::from(r"C:\Programs\one.exe")).unwrap();
+        let second = PinnedApp::new("Two", PathBuf::from(r"C:\Programs\two.exe")).unwrap();
+        assert!(cfg.add_pinned_app(first.clone()));
+        let mut settings = SettingsUi::new(cfg.clone());
+
+        assert!(cfg.add_pinned_app(second.clone()));
+        settings.apply_config(&cfg);
+        assert_eq!(settings.draft.pinned_apps, [first.clone(), second]);
+        assert!(!settings.pins_conflict);
+
+        settings.draft.pinned_apps[0].name = "Edited here".into();
+        cfg.pinned_apps.pop();
+        settings.apply_config(&cfg);
+        assert_eq!(settings.applied.pinned_apps, [first]);
+        assert_eq!(settings.draft.pinned_apps[0].name, "Edited here");
+        assert_eq!(settings.draft.pinned_apps.len(), 2);
+        assert!(settings.pins_conflict);
+    }
 
     #[test]
     fn recorded_shortcut_preserves_leader_and_sided_modifier() {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use keyhelm_plugin_api::search::{Api, Entry, Wake, FILE, SHELL, SYMBOL};
+use keyhelm_plugin_api::search::{Api, Entry, Status, Wake, FILE, SHELL, STATUS_SYMBOL, SYMBOL};
 
 use crate::commands::{self, AppTarget, CommandRow, ResultCommand};
 use crate::plugin_host::Module;
@@ -61,6 +61,14 @@ pub(crate) enum SearchChange {
 /// 唤醒界面线程。窗口已退出时返回 false。
 pub(crate) type SearchWake = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// 搜索后端可用性，供启动器在依赖缺失时显示可操作提示。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SearchAvailability {
+    #[default]
+    Ready,
+    Unavailable,
+}
+
 /// 一个弹窗对应一个会话。方法在界面线程执行，耗时任务由插件排队处理。
 /// 停用插件或关闭窗口时，宿主丢弃会话，由会话负责取消后台工作。
 pub(crate) trait SearchSession {
@@ -68,27 +76,54 @@ pub(crate) trait SearchSession {
     fn search(&mut self, query: &str, limit: usize) -> SearchResponse;
     /// 接收一条后台更新，供宿主决定是否刷新列表。
     fn poll(&mut self) -> SearchChange;
+
+    /// 只有文件搜索插件使用文件范围，应用搜索保持默认的全局范围。
+    fn file_scope(&self) -> bool {
+        false
+    }
+
+    /// 旧版搜索插件没有状态导出时按可用处理，保持 ABI 兼容。
+    fn availability(&self) -> SearchAvailability {
+        SearchAvailability::Ready
+    }
 }
 
 struct ExternalSearch {
     api: Api,
     session: NonNull<c_void>,
+    status: Option<Status>,
+    file_scope: bool,
 }
 
 /// 每个启动器窗口向已加载的 DLL 创建独立会话。
-pub(crate) fn open_external(module: Module, wake: SearchWake) -> Option<Box<dyn SearchSession>> {
+pub(crate) fn open_external(
+    module: Module,
+    wake: SearchWake,
+    file_scope: bool,
+) -> Option<Box<dyn SearchSession>> {
     let entry: Entry = unsafe { module.symbol(SYMBOL)? };
     let api = *unsafe { entry().as_ref()? };
+    let status = unsafe { module.symbol::<Status>(STATUS_SYMBOL) };
     let context = Box::into_raw(Box::new(wake)) as usize;
     // 建立会话后，唤醒句柄随最后一个后台使用者释放，包括建立失败的情况。
-    let session = NonNull::new(unsafe {
+    let session = unsafe {
         (api.create)(Wake {
             context,
             notify,
             release,
         })
-    })?;
-    Some(Box::new(ExternalSearch { api, session }))
+    };
+    let Some(session) = NonNull::new(session) else {
+        // 插件创建失败时没有机会触发 Drop，主动释放宿主分配的唤醒句柄。
+        unsafe { release(context) };
+        return None;
+    };
+    Some(Box::new(ExternalSearch {
+        api,
+        session,
+        status,
+        file_scope,
+    }))
 }
 
 /// 已关闭的窗口由原 SearchWake 识别，句柄本身由后台会话持有。
@@ -124,6 +159,17 @@ impl SearchSession for ExternalSearch {
             1 => SearchChange::Query,
             2 => SearchChange::Index,
             _ => SearchChange::None,
+        }
+    }
+
+    fn file_scope(&self) -> bool {
+        self.file_scope
+    }
+
+    fn availability(&self) -> SearchAvailability {
+        match self.status.map(|status| unsafe { status() }) {
+            Some(keyhelm_plugin_api::search::STATUS_UNAVAILABLE) => SearchAvailability::Unavailable,
+            _ => SearchAvailability::Ready,
         }
     }
 }

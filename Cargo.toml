@@ -8,9 +8,12 @@ description = "Keyboard-driven desktop controls for Windows"
 resolver = "2"
 members = [
     "crates/plugin_api",
+    "examples/home-starter",
     "examples/plugin-starter",
     "src/plugins/app_search",
+    "src/plugins/file_search",
     "src/plugins/mouse",
+    "src/plugins/pinned_apps",
     "src/plugins/remap",
     "src/plugins/screen_search",
 ]
@@ -18,6 +21,8 @@ default-members = ["."]
 
 [dependencies]
 keyhelm-plugin-api = { path = "crates/plugin_api" }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1.1", default-features = false, features = ["std", "serde", "parse", "display"] }
 # 桌面控件使用 egui。只启用 OpenGL 后端与系统字体，避免打包 WGPU 和中文字体文件。
 egui = { version = "=0.38.1", default-features = false }
 eframe = { version = "=0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts"] }

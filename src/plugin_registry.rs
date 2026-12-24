@@ -15,6 +15,7 @@ pub(crate) mod screen_search;
 use crate::keys::Builtin;
 use crate::plugin_definition::{Command, Definition};
 use crate::search::{self, SearchSession, SearchWake};
+use keyhelm_plugin_api::pinned_apps;
 
 pub(crate) struct OfficialPlugin {
     pub id: &'static str,
@@ -22,31 +23,26 @@ pub(crate) struct OfficialPlugin {
 
 pub(crate) const OFFICIAL: &[OfficialPlugin] = &[
     OfficialPlugin { id: "app_search" },
+    OfficialPlugin { id: "file_search" },
     OfficialPlugin { id: "screen_search" },
     OfficialPlugin { id: "mouse" },
     OfficialPlugin { id: "remap" },
+    OfficialPlugin { id: pinned_apps::ID },
 ];
 
-/// 0.1.0 版 ZIP 只有身份字段，保留其加载与已有配置的匹配。
+/// 用当前清单为纯逻辑测试提供官方插件能力。
+#[cfg(test)]
 fn official_definition(id: &str) -> Option<Definition> {
     let bytes = match id {
-        "app_search" => include_bytes!("plugins/app_search/manifest.ini").as_slice(),
-        "screen_search" => include_bytes!("plugins/screen_search/manifest.ini").as_slice(),
-        "mouse" => include_bytes!("plugins/mouse/manifest.ini").as_slice(),
-        "remap" => include_bytes!("plugins/remap/manifest.ini").as_slice(),
+        "app_search" => include_bytes!("plugins/app_search/manifest.toml").as_slice(),
+        "file_search" => include_bytes!("plugins/file_search/manifest.toml").as_slice(),
+        "screen_search" => include_bytes!("plugins/screen_search/manifest.toml").as_slice(),
+        "mouse" => include_bytes!("plugins/mouse/manifest.toml").as_slice(),
+        "remap" => include_bytes!("plugins/remap/manifest.toml").as_slice(),
+        pinned_apps::ID => include_bytes!("plugins/pinned_apps/manifest.toml").as_slice(),
         _ => return None,
     };
     crate::plugin_definition::parse(bytes).ok()
-}
-
-fn supplement_legacy_definition(definition: &mut Definition) {
-    if definition.version != "0.1.0" || !definition.settings.is_empty() || !definition.commands.is_empty() { return; }
-    let Some(official) = official_definition(&definition.id) else { return; };
-    definition.settings = official.settings;
-    // 旧屏幕标签 DLL 只有扫描入口，不能根据当前清单替它注册网格。
-    definition.commands = official.commands.into_iter().filter(|command| definition.id != "screen_search" || command.key != "grid").collect();
-    definition.name_zh = official.name_zh;
-    definition.name_en = official.name_en;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +58,10 @@ impl Default for PluginSettings {
             disabled: Vec::new(),
             // 纯逻辑回归测试模拟官方插件已安装，真实宿主必须发现外置包。
             active: if cfg!(test) { OFFICIAL.iter().map(|plugin| plugin.id.to_string()).collect() } else { Vec::new() },
-            definitions: if cfg!(test) { OFFICIAL.iter().filter_map(|plugin| official_definition(plugin.id)).collect() } else { Vec::new() },
+            #[cfg(test)]
+            definitions: OFFICIAL.iter().map(|plugin| official_definition(plugin.id).expect("valid official manifest")).collect(),
+            #[cfg(not(test))]
+            definitions: Vec::new(),
         }
     }
 }
@@ -84,7 +83,6 @@ impl PluginSettings {
                     active.push(definition.id.clone());
                 }
             }
-            supplement_legacy_definition(&mut definition);
             definitions.push(definition);
         }
         self.definitions = definitions;
@@ -136,8 +134,9 @@ impl PluginSettings {
         }
     }
 
+    /// 模拟未声明九宫格能力的屏幕标签插件。
     #[cfg(test)]
-    pub(crate) fn use_legacy_screen_search(&mut self) {
+    pub(crate) fn remove_screen_grid_command(&mut self) {
         if let Some(definition) = self.definitions.iter_mut().find(|definition| definition.id == "screen_search") {
             definition.commands.retain(|command| command.key != "grid");
         }
@@ -147,17 +146,31 @@ impl PluginSettings {
 
     pub fn remap_enabled(&self) -> bool { self.active("remap") }
 
+    /// 固定区与编辑页只在官方插件成功激活后开放。
+    pub fn pinned_apps_enabled(&self) -> bool {
+        self.active(pinned_apps::ID)
+    }
+
     pub fn search_changed(&self, next: &Self) -> bool {
-        ["app_search", "screen_search"].iter().any(|id| self.active(id) != next.active(id))
+        ["app_search", "file_search", "screen_search"].iter().any(|id| self.active(id) != next.active(id))
             || !self.commands().eq(next.commands())
     }
 
     /// 窗口只为当前启用的搜索插件创建一次会话。
     pub fn open_search(&self, wake: SearchWake) -> Vec<Box<dyn SearchSession>> {
-        if !self.active("app_search") { return Vec::new(); }
-        let session = crate::plugin_host::module("app_search").and_then(|module| search::open_external(module, wake.clone()));
-        #[cfg(test)]
-        let session = session.or_else(|| app_search::start(wake));
-        session.into_iter().collect()
+        let mut sessions = Vec::new();
+        if self.active("app_search") {
+            let session = crate::plugin_host::module("app_search")
+                .and_then(|module| search::open_external(module, wake.clone(), false));
+            #[cfg(test)]
+            let session = session.or_else(|| app_search::start(wake.clone()));
+            sessions.extend(session);
+        }
+        if self.active("file_search") {
+            let session = crate::plugin_host::module("file_search")
+                .and_then(|module| search::open_external(module, wake.clone(), true));
+            sessions.extend(session);
+        }
+        sessions
     }
 }

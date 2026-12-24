@@ -2,10 +2,14 @@
 
 use std::{collections::BTreeMap, fs, io::Read, mem, sync::{Mutex, OnceLock}};
 
+use crate::plugin_definition::MANIFEST_FILE;
 use keyhelm_plugin_api::{identity, Identity};
 use windows::{core::{PCSTR, PCWSTR}, Win32::{
     Foundation::{FreeLibrary, HMODULE},
-    System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+    System::LibraryLoader::{
+        GetModuleHandleExW, GetProcAddress, LoadLibraryExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    },
 }};
 
 /// 只缓存通过版本握手的模块。原生代码在进程退出时统一解除映射。
@@ -29,7 +33,51 @@ pub(crate) fn module(id: &str) -> Option<Module> {
     MODULES.get()?.lock().ok()?.get(id).map(|entry| entry.1)
 }
 
-/// 安装器原子更新的目录指针。合并的屏幕插件和旧包可以有相同的公开版本号。
+/// 同步读取插件时固定其加载状态。回调期间不能重入模块注册表。
+pub(crate) fn with_module<R>(id: &str, call: impl FnOnce(Module) -> R) -> Option<R> {
+    let modules = MODULES.get()?.lock().ok()?;
+    Some(call(modules.get(id)?.1))
+}
+
+/// 获取一次独立的 DLL 引用，允许第三方回调与插件注册表操作并行。
+pub(crate) fn with_retained_module<R>(id: &str, call: impl FnOnce(Module) -> R) -> Option<R> {
+    struct Retained {
+        handle: HMODULE,
+    }
+
+    impl Drop for Retained {
+        fn drop(&mut self) {
+            let _ = unsafe { FreeLibrary(self.handle) };
+        }
+    }
+
+    let retained = {
+        let modules = MODULES.get()?.lock().ok()?;
+        let module = modules.get(id)?.1;
+        let mut handle = HMODULE::default();
+        // 模块句柄也是映像基址。引用计数增加前始终持锁，防止并发解除映射。
+        unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                PCWSTR(module.0 as *const u16),
+                &mut handle,
+            )
+            .ok()?;
+        }
+        Retained { handle }
+    };
+    Some(call(Module(retained.handle.0 as isize)))
+}
+
+/// 释放已停用插件的 DLL。调用方必须先销毁所有保存插件函数表的运行时对象。
+pub(crate) fn unload(id: &str) -> bool {
+    let Some(modules) = MODULES.get() else { return false };
+    let Ok(mut loaded) = modules.lock() else { return false };
+    let Some((_, module)) = loaded.remove(id) else { return false };
+    unsafe { FreeLibrary(HMODULE(module.0 as *mut _)).is_ok() }
+}
+
+/// 安装器原子更新的版本目录指针。
 fn installed_slot(id: &str) -> Option<String> {
     if !crate::plugin_definition::valid_id(id) { return None; }
     let dir = crate::plugin_package::root().ok()?.join(id);
@@ -67,7 +115,7 @@ pub(crate) fn definitions() -> Vec<(String, crate::plugin_definition::Definition
 pub(crate) fn definition(id: &str, slot: &str) -> Option<crate::plugin_definition::Definition> {
     let version = crate::plugin_package::slot_version(id, slot)?;
     let directory = crate::plugin_package::root().ok()?.join(id).join(slot);
-    crate::plugin_package::read_definition(&directory.join("manifest.ini"))
+    crate::plugin_package::read_definition(&directory.join(MANIFEST_FILE))
         .filter(|definition| definition.id == id && definition.version == version)
 }
 
@@ -79,6 +127,7 @@ pub(crate) fn refresh(id: &str, slot: &str) -> bool {
     let Ok(root) = crate::plugin_package::root() else { return false };
     let directory = root.join(id).join(slot);
     if !crate::plugin_package::trusted_installed(&directory) { return false; }
+    let Some(definition) = definition(id, slot) else { return false; };
     let file = directory.join("plugin.dll");
     let file: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(file.as_os_str()).chain([0]).collect();
     unsafe {
@@ -87,12 +136,13 @@ pub(crate) fn refresh(id: &str, slot: &str) -> bool {
         let handshake: Option<unsafe extern "C" fn() -> Identity> = module.symbol(b"keyhelm_plugin_v1\0");
         let has_grid = module.symbol::<keyhelm_plugin_api::grid::Entry>(keyhelm_plugin_api::grid::SYMBOL).is_some();
         // 扩展能力必须有相应入口，普通第三方命令仍使用原有的执行入口。
-        let missing_entry = definition(id, slot).is_some_and(|definition| {
-            definition.command_exports().any(|name| GetProcAddress(handle, PCSTR(name.as_ptr())).is_none())
-        });
+        let missing_entry = definition.command_exports().any(|name| GetProcAddress(handle, PCSTR(name.as_ptr())).is_none());
+        let missing_pins = id == keyhelm_plugin_api::pinned_apps::ID
+            && module.symbol::<keyhelm_plugin_api::pinned_apps::Entry>(keyhelm_plugin_api::pinned_apps::SYMBOL).is_none();
         if !handshake.is_some_and(|entry| entry() == identity(id))
-            || (id == "screen_search" && slot.ends_with("-grid") && !has_grid)
-            || missing_entry {
+            || (id == "screen_search" && has_grid != crate::plugin_package::declares_grid(&definition))
+            || missing_entry
+            || missing_pins {
             let _ = FreeLibrary(handle);
             return false;
         }
@@ -124,21 +174,21 @@ mod tests {
 
     #[test]
     #[ignore = "requires release ZIPs and an isolated LOCALAPPDATA directory"]
-    fn four_release_packages_install_activate_and_uninstall() {
+    fn official_release_packages_install_activate_and_uninstall() {
         let source = test_packages();
         let entries = [
             ("app_search", b"keyhelm_search_v1\0".as_slice()),
+            ("file_search", b"keyhelm_search_v1\0".as_slice()),
             ("screen_search", b"keyhelm_scan_v1\0".as_slice()),
             ("mouse", b"keyhelm_mouse_v1\0".as_slice()),
             ("remap", b"keyhelm_remap_v1\0".as_slice()),
+            (keyhelm_plugin_api::pinned_apps::ID, keyhelm_plugin_api::pinned_apps::SYMBOL),
         ];
         let config = Config::default().with_installed_plugins();
         assert!(entries.iter().all(|(id, _)| !config.plugins.active(id)));
         for (id, _) in entries {
-            let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/plugins").join(id).join("manifest.ini");
-            let version = fs::read_to_string(manifest).unwrap().lines()
-                .find_map(|line| line.split_once('=').filter(|(key, _)| key.trim() == "version").map(|(_, v)| v.trim().to_owned()))
-                .unwrap();
+            let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/plugins").join(id).join(MANIFEST_FILE);
+            let version = plugin_package::read_definition(&manifest).unwrap().version;
             let bundled = source.join(format!("{id}-{version}-windows-x64.zip"));
             let package = plugin_package::install(Source::File(bundled)).unwrap();
             assert_eq!(package.id, id);
@@ -159,24 +209,5 @@ mod tests {
         }
         let config = config.with_installed_plugins();
         assert!(entries.iter().all(|(id, _)| !config.plugins.active(id)));
-    }
-
-    #[test]
-    #[ignore = "requires old and merged screen search ZIPs and an isolated LOCALAPPDATA directory"]
-    fn installing_merged_screen_search_keeps_the_old_mapping_until_restart() {
-        let source = test_packages();
-        let old = std::env::var_os("KEYHELM_LEGACY_SCREEN_TEST_ZIP").expect("original screen search ZIP is required");
-        plugin_package::install(Source::File(old.into())).unwrap();
-        let cfg = Config::default().with_installed_plugins();
-        assert!(cfg.plugins.mode_enabled(crate::keys::Builtin::Hints));
-        assert!(!cfg.plugins.mode_enabled(crate::keys::Builtin::Grid));
-        assert_eq!(loaded_slot("screen_search").as_deref(), Some("0.1.0"));
-
-        plugin_package::install(Source::File(source.join("screen_search-0.1.0-windows-x64.zip"))).unwrap();
-        let cfg = cfg.with_installed_plugins();
-        assert_eq!(installed("screen_search").as_deref(), Some("0.1.0"));
-        assert!(update_pending("screen_search"));
-        assert!(cfg.plugins.mode_enabled(crate::keys::Builtin::Hints));
-        assert!(!cfg.plugins.mode_enabled(crate::keys::Builtin::Grid));
     }
 }

@@ -1,0 +1,14 @@
+id = "mouse"
+version = "0.1.0"
+abi = 1
+arch = "x86_64"
+name_zh = "键盘鼠标"
+name_en = "Keyboard mouse"
+
+[setting.speed]
+type = "integer"
+label_zh = "指针移动速度（%）"
+label_en = "Pointer speed (%)"
+default = 100
+min = 10
+max = 400

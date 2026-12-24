@@ -112,6 +112,8 @@ pub(super) enum Icon {
     Shortcuts,
     Plugins,
     Commands,
+    PinnedApps,
+    Home,
 }
 
 /// 绘制带可聚焦键盘目标的小型导航项。
@@ -190,6 +192,33 @@ fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, stroke: S
             line(-3.5, -2.0, -1.2, 0.0);
             line(-1.2, 0.0, -3.5, 2.0);
             line(1.0, 2.0, 3.5, 2.0);
+        }
+        Icon::PinnedApps => {
+            painter.line(
+                vec![
+                    point(-2.5, -5.5),
+                    point(3.5, -5.5),
+                    point(2.4, -0.5),
+                    point(4.5, 2.0),
+                    point(-4.5, 2.0),
+                    point(-2.4, -0.5),
+                    point(-2.5, -5.5),
+                ],
+                stroke,
+            );
+            line(0.0, 2.0, 0.0, 6.0);
+        }
+        Icon::Home => {
+            painter.line(
+                vec![point(-6.0, -0.5), point(0.0, -6.0), point(6.0, -0.5)],
+                stroke,
+            );
+            painter.line(
+                vec![
+                    point(-4.5, -1.8), point(-4.5, 5.5), point(4.5, 5.5), point(4.5, -1.8),
+                ],
+                stroke,
+            );
         }
     }
 }

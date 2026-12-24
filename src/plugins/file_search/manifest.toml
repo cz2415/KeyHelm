@@ -1,0 +1,6 @@
+id = "file_search"
+version = "0.1.0"
+abi = 1
+arch = "x86_64"
+name_zh = "文件搜索"
+name_en = "File search"

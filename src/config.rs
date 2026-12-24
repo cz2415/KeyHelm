@@ -1,5 +1,4 @@
-//! 设置文件位于 `%APPDATA%\KeyHelm\KeyHelm.ini`。
-//! 格式是最普通的 ini, 手改也行; 改完在托盘菜单里点"重新加载配置".
+//! 设置文件位于 `%APPDATA%\KeyHelm\KeyHelm.toml`。
 
 use std::{collections::{BTreeMap, BTreeSet}, fs};
 use std::io::{self, Write};
@@ -8,27 +7,39 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use crate::commands::{self, UserCommand};
 use crate::keys;
-use crate::plugins::{PluginSettings, OFFICIAL};
+use crate::pinned_apps::{PinnedApp, MAX_PINS};
+use crate::plugins::PluginSettings;
 use crate::plugins::remap::{ApplicationScope, Table};
 
-const FILE: &str = "KeyHelm.ini";
+#[path = "config/document.rs"]
+mod document;
 
-/// 读完整命令段后统一校验，旧的动作类型只用于兼容旧配置。
-#[derive(Default)]
-struct CommandSection<'a> {
-    kind: Option<&'a str>,
-    action: Option<&'a str>,
-    aliases: Option<&'a str>,
-    name: Option<&'a str>,
+const FILE: &str = "KeyHelm.toml";
+
+/// 首页区块偏好与插件安装状态独立，停用或卸载时保留。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HomePreferences {
+    order: Vec<String>,
+    hidden: BTreeSet<String>,
 }
 
-/// 指定软件规则的各字段可按任意顺序保存，读完整段后再校验。
-#[derive(Default)]
-struct ScopedMapSection<'a> {
-    exe: &'a str,
-    class: &'a str,
-    trigger: Option<&'a str>,
-    action: Option<&'a str>,
+/// 设置及启动器共用的区块顺序和显示状态。
+pub(crate) struct HomeSection<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub visible: bool,
+}
+
+impl HomePreferences {
+    /// 保存过的区块优先，未排序的区块按固定应用、插件 ID 的顺序追加。
+    fn sort_sections(&self, sections: &mut [HomeSection<'_>]) {
+        use keyhelm_plugin_api::pinned_apps::ID;
+        let order: BTreeMap<_, _> = self.order.iter().enumerate()
+            .map(|(index, id)| (id.as_str(), index)).collect();
+        sections.sort_by_key(|section| (
+            order.get(section.id).copied().unwrap_or(usize::MAX), section.id != ID, section.id
+        ));
+    }
 }
 
 /// 设置窗口和启动器的界面主题.
@@ -72,6 +83,9 @@ pub struct Config {
     pub launcher: Option<keys::Chord>,
     /// 已安装插件和用户启用偏好。
     pub plugins: PluginSettings,
+    /// 固定项按用户指定的顺序保存，插件停用或卸载后仍可恢复。
+    pub(crate) pinned_apps: Vec<PinnedApp>,
+    pub(crate) home: HomePreferences,
     /// 各插件按 ID 隔离，卸载或升级时仍可恢复用户设置。
     plugin_values: BTreeMap<String, BTreeMap<String, String>>,
     /// 本机命令和按完整 ID 保存的别名。插件卸载时保留其别名。
@@ -106,6 +120,8 @@ pub struct Config {
     pub table: Arc<Table>,
     /// 解析不了的映射和原因.
     pub errors: Vec<String>,
+    /// 读取设置时发现的问题，在根据插件状态重建映射表后也要显示。
+    load_errors: Vec<String>,
 }
 
 /// 默认的快捷键映射, 照 space.ahk. `leader` 就是 [keys] 里设的那个键 (默认 Space).
@@ -153,6 +169,8 @@ impl Default for Config {
             move_key: 0x5C,
             launcher: Some(keys::Chord { mods: u16::from(keys::ALT), key: 0x11, ..Default::default() }),
             plugins: PluginSettings::default(),
+            pinned_apps: Vec::new(),
+            home: HomePreferences::default(),
             plugin_values: BTreeMap::new(),
             user_commands: BTreeMap::new(),
             command_aliases: BTreeMap::new(),
@@ -171,6 +189,7 @@ impl Default for Config {
             scoped_maps: Vec::new(),
             table: Arc::default(),
             errors: Vec::new(),
+            load_errors: Vec::new(),
         }
         .finish()
     }
@@ -210,7 +229,6 @@ impl Config {
 
     /// 把映射解析好, 解析不了的记到 `errors` 里 (原因用界面语言写).
     pub fn finish(mut self) -> Config {
-        self.migrate_command_bindings();
         let (mut table, mut errors) = Table::build_scoped(&self.maps, &self.scoped_maps, self.leader, self.is_en());
         // 停用的模式绑定留在配置中，在键盘匹配开始前从运行表移除。
         table.maps.retain(|map| self.mapping_available(map));
@@ -223,43 +241,8 @@ impl Config {
             });
         }
         self.table = Arc::new(table);
-        self.errors = errors;
+        self.errors = self.load_errors.iter().cloned().chain(errors).collect();
         self
-    }
-
-    /// 旧运行、插件和单独模式动作换成稳定 ID；原触发键及参数完整保留。
-    fn migrate_command_bindings(&mut self) {
-        let en = self.is_en();
-        let actions = self.maps.iter().map(|(_, action)| action)
-            .chain(self.scoped_maps.iter().map(|(_, _, action)| action));
-        let mut reserved: BTreeSet<_> = actions.filter_map(|action| {
-            commands::parse_binding(action).map(str::to_owned)
-        }).collect();
-        let mut next = 1;
-        let actions = self.maps.iter_mut().map(|(_, action)| action)
-            .chain(self.scoped_maps.iter_mut().map(|(_, _, action)| action));
-        for action in actions {
-            if let Ok(Some(run)) = keys::parse_run(action, en) {
-                let id = loop {
-                    let id = format!("user.migrated-{next}");
-                    next += 1;
-                    if !self.user_commands.contains_key(&id) && !self.command_aliases.contains_key(&id)
-                        && reserved.insert(id.clone()) { break id; }
-                };
-                *action = format!("{{command:{id}}}");
-                self.user_commands.insert(id, UserCommand { display_name: String::new(), run: Arc::new(run) });
-            } else if let Some(plugin) = commands::PluginCommand::parse(action) {
-                *action = format!("{{command:{}/{}}}", plugin.plugin, plugin.key);
-            } else if action.starts_with('{') && commands::parse_binding(action).is_none() {
-                if let Ok(steps) = keys::parse_action(action, en) {
-                    match steps.as_slice() {
-                        [keys::Step::Builtin(keys::Builtin::Grid)] => *action = "{command:screen_search/grid}".into(),
-                        [keys::Step::Builtin(keys::Builtin::Hints)] => *action = "{command:screen_search/open}".into(),
-                        _ => {}
-                    }
-                }
-            }
-        }
     }
 
     pub(crate) fn user_commands(&self) -> impl Iterator<Item = (&str, &UserCommand)> {
@@ -357,8 +340,76 @@ impl Config {
     pub(crate) fn mapping_available(&self, mapping: &crate::plugins::remap::Mapping) -> bool {
         mapping.builtin().is_none_or(|mode| self.plugins.mode_enabled(mode))
             && mapping.command_id().is_none_or(|id| crate::commands::available(self, id))
-            && mapping.plugin_command().is_none_or(|command| self.plugins.command(&command.plugin, &command.key).is_some())
             && (self.plugins.remap_enabled() || mapping.is_command_binding())
+    }
+
+    /// 追加固定项。同一 Windows 路径保留原有位置与名称。
+    pub(crate) fn add_pinned_app(&mut self, app: PinnedApp) -> bool {
+        if self.pinned_apps.len() >= MAX_PINS
+            || self.pinned_apps.iter().any(|item| item.path_eq(&app.path))
+        {
+            return false;
+        }
+        self.pinned_apps.push(app);
+        true
+    }
+
+    /// 按启动路径移除固定项，保留其他条目的相对顺序。
+    pub(crate) fn remove_pinned_app(&mut self, path: &Path) -> bool {
+        let Some(index) = self.pinned_apps.iter().position(|item| item.path_eq(path)) else {
+            return false;
+        };
+        self.pinned_apps.remove(index);
+        true
+    }
+
+    /// 返回生效的区块，包括被用户隐藏的区块，方便在设置中重新显示。
+    pub(crate) fn home_sections(&self) -> Vec<HomeSection<'_>> {
+        use keyhelm_plugin_api::pinned_apps::ID;
+        let mut sections: Vec<_> = self.plugins.definitions().iter()
+            .filter(|entry| (entry.home || entry.id == ID) && self.plugins.active(&entry.id))
+            .map(|entry| HomeSection {
+                id: &entry.id,
+                title: if entry.id == ID {
+                    crate::pinned_apps::label(self.is_en())
+                } else if self.is_en() {
+                    &entry.name_en
+                } else {
+                    &entry.name_zh
+                },
+                visible: !self.home.hidden.contains(&entry.id),
+            }).collect();
+        self.home.sort_sections(&mut sections);
+        sections
+    }
+
+    /// 设置区块是否显示。启用状态仍由插件页单独管理。
+    pub(crate) fn set_home_section_visible(&mut self, id: &str, visible: bool) {
+        if visible {
+            self.home.hidden.remove(id);
+        } else if crate::plugin_definition::valid_id(id) {
+            self.home.hidden.insert(id.to_owned());
+        }
+    }
+
+    /// 交换两个现有区块，也保留当前未安装区块的位置偏好。
+    pub(crate) fn move_home_section(&mut self, from: usize, to: usize) {
+        let sections = self.home_sections();
+        if from == to || from >= sections.len() || to >= sections.len() {
+            return;
+        }
+        let from_id = sections[from].id.to_owned();
+        let to_id = sections[to].id.to_owned();
+        let mut order = self.home.order.clone();
+        for section in sections {
+            if !order.iter().any(|id| id == section.id) {
+                order.push(section.id.to_owned());
+            }
+        }
+        let from = order.iter().position(|id| id == &from_id).expect("section in order");
+        let to = order.iter().position(|id| id == &to_id).expect("section in order");
+        order.swap(from, to);
+        self.home.order = order;
     }
 
     /// 当前定义负责校验。旧版本留下的不兼容值仍可在原版恢复。
@@ -393,345 +444,82 @@ impl Config {
         self.plugin_values = current.plugin_values;
     }
 
+    /// 从完整 TOML 读取设置。若语法错误，返回默认值并保留错误详情。
     pub fn from_text(text: &str) -> Config {
-        let mut c = Config::default();
-        let mut maps: Vec<(usize, (String, String))> = Vec::new();
-        let mut scoped_sections: BTreeMap<usize, ScopedMapSection<'_>> = BTreeMap::new();
-        let mut command_sections: BTreeMap<String, CommandSection<'_>> = BTreeMap::new();
-        let mut section = String::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let k = k.trim().to_ascii_lowercase();
-            let v = v.trim();
-            let num = |v: &str, lo: i32, hi: i32| v.parse::<i32>().ok().map(|n| n.clamp(lo, hi));
-            match (section.as_str(), k.as_str()) {
-                ("plugins", id) => {
-                    if v.eq_ignore_ascii_case("true") {
-                        c.plugins.set_enabled(id, true);
-                    } else if v.eq_ignore_ascii_case("false") {
-                        c.plugins.set_enabled(id, false);
-                    }
-                }
-                ("keys", "trigger") => {
-                    if let Some(t) = keys::parse_key(v) {
-                        c.trigger = t;
-                    }
-                }
-                ("keys", "move") => {
-                    if let Some(k) = keys::parse_key(v) {
-                        c.move_key = k;
-                    }
-                }
-                ("keys", "launcher") => {
-                    if let Ok(chord) = keys::parse_launcher_shortcut(v, c.is_en()) {
-                        c.launcher = chord;
-                    }
-                }
-                ("keys", "leader") => {
-                    if v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("off") {
-                        c.leader = None;
-                    } else if let Some(k) = keys::parse_key(v) {
-                        c.leader = Some(k);
-                    }
-                }
-                ("keys", "leader_wait") => {
-                    if let Some(n) = num(v, 0, 500) {
-                        c.leader_wait = n as u32;
-                    }
-                }
-                ("mouse", "speed") => {
-                    if let Some(s) = num(v, 10, 400) {
-                        c.speed = s as u32;
-                    }
-                }
-                ("style", "font") => {
-                    if !v.is_empty() {
-                        c.font = v.to_string();
-                    }
-                }
-                ("style", "size") => {
-                    if let Some(n) = num(v, 6, 48) {
-                        c.font_px = n;
-                    }
-                }
-                ("style", "pad") => {
-                    if let Some(n) = num(v, 0, 24) {
-                        c.pad = n;
-                    }
-                }
-                ("style", "radius") => {
-                    if let Some(n) = num(v, 0, 20) {
-                        c.radius = n;
-                    }
-                }
-                ("style", "mask") => {
-                    if let Some(rgb) = parse_hex(v) {
-                        c.mask[..3].copy_from_slice(&rgb);
-                    }
-                }
-                ("style", "mask_alpha") => {
-                    if let Some(a) = num(v, 0, 100) {
-                        c.mask[3] = from_percent(a);
-                    }
-                }
-                ("style", "label_bg") => {
-                    if let Some(rgb) = parse_hex(v) {
-                        c.pill[..3].copy_from_slice(&rgb);
-                    }
-                }
-                ("style", "label_alpha") => {
-                    if let Some(a) = num(v, 0, 100) {
-                        c.pill[3] = from_percent(a);
-                    }
-                }
-                ("style", "label_fg") => {
-                    if let Some(rgb) = parse_hex(v) {
-                        c.ink[..3].copy_from_slice(&rgb);
-                    }
-                }
-                ("style", "tile") => {
-                    if let Some(rgb) = parse_hex(v) {
-                        c.tile = rgb;
-                    }
-                }
-                ("ui", "lang") => {
-                    if v.eq_ignore_ascii_case("en") {
-                        c.lang = "en".to_string();
-                    } else if v.eq_ignore_ascii_case("zh") {
-                        c.lang = "zh".to_string();
-                    }
-                }
-                ("ui", "theme") => {
-                    if let Some(theme) = Theme::parse(v) {
-                        c.theme = theme;
-                    }
-                }
-                ("map", n) => {
-                    if let (Ok(n), Some((trig, act))) = (n.parse::<usize>(), v.split_once('>')) {
-                        maps.push((n, (trig.trim().to_string(), act.trim().to_string())));
-                    }
-                }
-                (section, "exe" | "class" | "trigger" | "action") if section.starts_with("map.app.") => {
-                    if let Ok(index) = section[8..].parse::<usize>() {
-                        let fields = scoped_sections.entry(index).or_default();
-                        match k.as_str() {
-                            "exe" => fields.exe = v,
-                            "class" => fields.class = v,
-                            "trigger" => fields.trigger = Some(v),
-                            _ => fields.action = Some(v),
-                        }
-                    }
-                }
-                (section, "kind" | "action" | "aliases" | "name") if section.starts_with("command.") => {
-                    let id = &section[8..];
-                    if commands::valid_id(id) {
-                        let fields = command_sections.entry(id.into()).or_default();
-                        match k.as_str() {
-                            "kind" => fields.kind = Some(v),
-                            "action" => fields.action = Some(v),
-                            "name" => fields.name = Some(v),
-                            _ => fields.aliases = Some(v),
-                        }
-                    }
-                }
-                (section, key) if section.starts_with("plugin.") => {
-                    let id = &section[7..];
-                    let value = v.strip_prefix('"').and_then(|value| value.strip_suffix('"')).unwrap_or(v);
-                    if crate::plugin_definition::valid_id(id) && crate::plugin_definition::valid_key(key)
-                        && value.len() <= crate::plugin_definition::MAX_SETTING_VALUE && !value.chars().any(char::is_control) {
-                        c.plugin_values.entry(id.into()).or_default().insert(key.into(), value.into());
-                    }
-                }
-                _ => {}
+        match toml::from_str::<document::Document>(text) {
+            Ok(data) => data.into_config(),
+            Err(error) => {
+                let mut config = Config::default();
+                config.load_errors.push(error.to_string());
+                config.finish()
             }
         }
-        maps.sort_by_key(|(n, _)| *n);
-        c.maps = maps.into_iter().map(|(_, m)| m).collect();
-        let mut scoped_errors = Vec::new();
-        for (index, fields) in scoped_sections {
-            let scope = ApplicationScope::new(fields.exe, fields.class, c.is_en());
-            match (scope, fields.trigger, fields.action) {
-                (Ok(scope), Some(trigger), Some(action)) => c.scoped_maps.push((scope, trigger.into(), action.into())),
-                (Err(error), _, _) => scoped_errors.push(format!("[map.app.{index}] {error}")),
-                _ => scoped_errors.push(format!("[map.app.{index}] {}", keys::tr(c.is_en(),
-                    "缺少触发组合或动作。", "Missing the trigger or action."))),
-            }
-        }
-        for (id, fields) in command_sections {
-            let aliases = fields.aliases.and_then(|value| {
-                // 占位程序名让别名列表沿用参数解析和转义规则。
-                keys::parse_run(&format!("{{run:aliases {value}}}"), c.is_en()).ok().flatten().map(|run| run.args)
-            }).unwrap_or_default();
-            let _ = c.set_command_aliases(&id, aliases);
-            if commands::is_user_id(&id) && matches!(fields.kind, None | Some("program" | "script")) {
-                // 旧版已将脚本保存成解释器与参数，直接读取同一条运行命令。
-                if let Some(Ok(Some(run))) = fields.action.map(|action| keys::parse_run(action, c.is_en())) {
-                    let display_name = fields.name.filter(|name| !name.chars().any(char::is_control)).unwrap_or_default();
-                    let command = UserCommand { display_name: display_name.into(), run: Arc::new(run) };
-                    if command.valid() { c.user_commands.insert(id, command); }
-                }
-            }
-        }
-        let mut config = c.finish();
-        config.errors.extend(scoped_errors);
-        config
     }
 
     pub fn is_en(&self) -> bool {
         self.lang == "en"
     }
 
-    /// 写成设置文件. 注释用界面语言.
+    /// 按 TOML 序列化持久字段。快捷键数组中的字符串和 Windows 路径交给库转义。
     pub fn to_text(&self) -> String {
-        let t = |zh: &'static str, en: &'static str| keys::tr(self.is_en(), zh, en);
-        let mut s = String::new();
-        s.push_str(t(
-            "; KeyHelm 的设置. 托盘图标右键 -> \"设置\" 可以用界面改; 手改之后右键 -> \"重新加载配置\".\n\n[ui]\n",
-            "; KeyHelm settings. Tray icon, right click -> \"Settings\" edits them in a window; after editing by hand: right click -> \"Reload config\".\n\
-             \n[ui]\n",
-        ));
-        s.push_str(&format!("lang = {}\n", if self.is_en() { "en" } else { "zh" }));
-        s.push_str(t("; 界面主题: light (浅色) 或 dark (深色)\n", "; interface theme: light or dark\n"));
-        s.push_str(&format!("theme = {}\n\n[keys]\n", self.theme.name()));
-        s.push_str(t("; 触发键: 点一下贴标签, 再点一下退出\n", "; trigger key: tap to label the targets, tap again to leave\n"));
-        s.push_str(&format!("trigger = {}\n", keys::key_name(self.trigger)));
-        s.push_str(t(
-            "; 移动键: 按住不放是移动层 (wasd 移动指针, q/e/x 点击, z/c 滚轮). 和触发键设成同一个键就两样都做;\n\
-             ; 分开的话, 单点一下移动键还是它原来的功能 (右 Win 是开始菜单)\n",
-            "; move key: hold it for the move layer (wasd moves the pointer, q/e/x click, z/c wheel). Same key as the trigger = it does both;\n\
-             ; when they differ, a tap on the move key keeps its normal function (right Win opens Start)\n",
-        ));
-        s.push_str(&format!("move = {}\n", keys::key_name(self.move_key)));
-        s.push_str(t("; 程序启动器快捷键，填 none 关闭。纯修饰键组合单独按下并全部松开时触发。\n",
-            "; Application launcher shortcut, none to disable. Press and release modifier-only chords on their own.\n"));
-        s.push_str(&format!("launcher = {}\n", self.launcher.as_ref().map(keys::chord_text).unwrap_or_else(|| "none".into())));
-        s.push_str(t("; Leader 键 (快捷键前缀), 不用就写 none\n", "; leader key (shortcut prefix), none to turn it off\n"));
-        s.push_str(&format!("leader = {}\n", self.leader.map(keys::key_name).unwrap_or_else(|| "none".to_string())));
-        s.push_str(t(
-            "; Leader 按住多少毫秒之后别的键才算快捷键. 打字快的话空格还没松开下一个字母就按下了, 会被当成快捷键,\n\
-             ; 调到 40 到 80 就不会 (用快捷键时 leader 要按住这么久). 0 是立刻.\n",
-            "; how many ms the leader must be held before other keys count as shortcuts. A fast typist hits the next letter before space\n\
-             ; is up and it would count as a shortcut; 40 to 80 avoids that (hold the leader that long to use one). 0 = at once.\n",
-        ));
-        s.push_str(&format!("leader_wait = {}\n", self.leader_wait));
-        s.push_str(t(
-            "\n[plugins]\n; 应用于已安装插件，填 false 停用。\n",
-            "\n[plugins]\n; Applies to installed plugins. Set false to disable.\n",
-        ));
-        for plugin in OFFICIAL {
-            s.push_str(&format!("{} = {}\n", plugin.id, self.plugins.requested(plugin.id)));
-        }
-        for id in self.plugins.disabled().filter(|id| !OFFICIAL.iter().any(|plugin| plugin.id == *id)) {
-            s.push_str(&format!("{id} = false\n"));
-        }
-        for (plugin, values) in &self.plugin_values {
-            s.push_str(&format!("\n[plugin.{plugin}]\n"));
-            for (key, value) in values {
-                s.push_str(&format!("{key} = \"{value}\"\n"));
-            }
-        }
-        let command_ids: BTreeSet<_> = self.user_commands.keys().chain(self.command_aliases.keys()).collect();
-        if !command_ids.is_empty() {
-            s.push_str(t("\n; 命令按完整名称保存。别名可搜索，含空格的别名用双引号括起来。\n",
-                "\n; Commands are stored by full ID. Quote aliases that contain spaces.\n"));
-        }
-        for id in command_ids {
-            s.push_str(&format!("\n[command.{id}]\n"));
-            if let Some(command) = self.user_command(id) {
-                if !command.display_name.is_empty() {
-                    s.push_str(&format!("name = {}\n", command.display_name));
-                }
-                s.push_str(&format!("action = {}\n", command.action_text()));
-            }
-            let aliases = self.command_aliases(id);
-            if !aliases.is_empty() {
-                s.push_str(&format!("aliases = {}\n", commands::argument_text(aliases)));
-            }
-        }
-        s.push_str(&format!(
-            "\n[mouse]\n{}\nspeed = {}\n\n[style]\n{}\n",
-            t("; 按住移动键移动指针的速度, 100 是原速", "; cursor speed of the move layer, 100 = normal"),
-            self.speed,
-            t("; 遮罩: 进了模式之后盖在目标窗口上的一层半透明色", "; mask: a translucent layer over the target window while a mode is active")
-        ));
-        s.push_str(&format!("mask = {}\nmask_alpha = {}\n", hex([self.mask[0], self.mask[1], self.mask[2]]), percent(self.mask[3])));
-        s.push_str(t("; 标签\n", "; labels\n"));
-        s.push_str(&format!(
-            "font = {}\nsize = {}\npad = {}\nradius = {}\nlabel_bg = {}\nlabel_alpha = {}\nlabel_fg = {}\n",
-            self.font,
-            self.font_px,
-            self.pad,
-            self.radius,
-            hex([self.pill[0], self.pill[1], self.pill[2]]),
-            percent(self.pill[3]),
-            hex([self.ink[0], self.ink[1], self.ink[2]])
-        ));
-        s.push_str(&format!("{}\ntile = {}\n", t("; 文字格标签的底色 (编辑器、文档这类文本区切出来的格子), 透明度和标签一样", "; color of the text-cell labels (cells cut out of editors, documents, inputs), same opacity as the labels"), hex(self.tile)));
-        s.push_str(t(
-            "\n[map]\n\
-             ; 快捷键: 触发 > 动作. 触发是 leader + 修饰键 + 主键 (leader+shift+o), 或者别的键 + leader (alt+leader),\n\
-             ; 也可以不带 leader (ctrl+j); 连按两次写成 leader+d*2.\n\
-             ; win/alt/ctrl/shift 匹配任一侧，lwin/rwin、lalt/ralt、lctrl/rctrl、lshift/rshift 指定一侧。\n\
-             ; 动作是一串按键: Left / Ctrl+Space / Home Enter Up;\n\
-             ; 鼠标: {mouse:left} {mouse:right} {mouse:middle} {mouse:double} {mouse:wheel:2} {mouse:hwheel:-1} {mouse:move:-20,0};\n\
-             ; 执行命令: {command:完整命令名}，例如 {command:screen_search/grid}。\n\
-             ; 用户命令的触发键末尾可写 [pass] 放行原键。\n",
-            "\n[map]\n\
-             ; shortcuts: trigger > action. A trigger is leader + modifiers + key (leader+shift+o), or other keys + leader (alt+leader),\n\
-             ; or no leader at all (ctrl+j); leader+d*2 means two taps.\n\
-             ; win/alt/ctrl/shift match either side. Use lwin/rwin, lalt/ralt, lctrl/rctrl, lshift/rshift for one side.\n\
-             ; An action is a row of keys: Left / Ctrl+Space / Home Enter Up;\n\
-             ; mouse: {mouse:left} {mouse:right} {mouse:middle} {mouse:double} {mouse:wheel:2} {mouse:hwheel:-1} {mouse:move:-20,0};\n\
-             ; Run a command with {command:full-id}, for example {command:screen_search/grid}.\n\
-             ; Add [pass] to a user command's trigger to forward the trigger key.\n",
-        ));
-        for (n, (trig, act)) in self.maps.iter().enumerate() {
-            s.push_str(&format!("{} = {} > {}\n", n + 1, trig, act));
-        }
-        for (n, (scope, trigger, action)) in self.scoped_maps.iter().enumerate() {
-            s.push_str(&format!("\n[map.app.{}]\n", n + 1));
-            if !scope.exe().is_empty() {
-                s.push_str(&format!("exe = {}\n", scope.exe()));
-            }
-            if !scope.class().is_empty() {
-                s.push_str(&format!("class = {}\n", scope.class()));
-            }
-            s.push_str(&format!("trigger = {trigger}\naction = {action}\n"));
-        }
-        s
+        let comment = keys::tr(
+            self.is_en(),
+            "# KeyHelm 设置。手动编辑后，在托盘菜单中选择「重新加载配置」。\n\n",
+            "# KeyHelm settings. After editing, choose Reload config from the tray menu.\n\n",
+        );
+        let data = toml::to_string_pretty(&document::Document::from(self))
+            .expect("configuration contains only TOML scalars, arrays, and maps");
+        format!("{comment}{data}")
     }
 
-    /// 读取已有设置，不创建配置文件。
+    /// 读取已有设置供合并，损坏或不存在时无可合并的数据。
     pub fn read_existing() -> Option<Config> {
-        fs::read_to_string(path()?).ok().map(|text| Config::from_text(&text))
+        Self::read_at(path()?).ok()
     }
 
-    /// 读取设置；文件不存在时写入默认值，读取失败时保留原文件。
+    /// 切换固定项前读盘，以便保留其他设置。文件无法读取时由调用方显示错误。
+    pub(crate) fn read_for_pin_change(&self) -> io::Result<Self> {
+        let path = path().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA"))?;
+        self.read_for_pin_change_at(path)
+    }
+
+    /// 只有尚未创建配置文件时，才使用当前内存中的设置。
+    fn read_for_pin_change_at(&self, path: &Path) -> io::Result<Self> {
+        match Self::read_at(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(self.clone()),
+            result => result,
+        }
+    }
+
+    /// 从磁盘读取一份可用于合并的配置，保留语法和访问错误。
+    fn read_at(path: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(path)?;
+        toml::from_str::<document::Document>(&text)
+            .map(document::Document::into_config)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    /// 读取 TOML 设置，首次使用时创建默认配置。
     pub fn load() -> Config {
-        let Some(path) = path() else { return Config::default().with_installed_plugins() };
-        let config = match fs::read_to_string(path) {
+        path().map_or_else(Config::default, Self::load_at).with_installed_plugins()
+    }
+
+    /// 仅在文件不存在时写入默认值。语法错误或其他读取失败时保留原文件。
+    fn load_at(path: &Path) -> Config {
+        match fs::read_to_string(path) {
             Ok(text) => Config::from_text(&text),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let c = Config::default();
-                // 设置截图也会读取配置；首次写入时只创建空缺的文件。
-                let _ = c.write(path, fs::OpenOptions::new().write(true).create_new(true));
-                c
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let config = Config::default();
+                let _ = config.write(path, fs::OpenOptions::new().write(true).create_new(true));
+                config
             }
             Err(_) => Config::default(),
-        };
-        config.with_installed_plugins()
+        }
     }
 
     /// 在进入输入回调之前发现本地插件，再按生效能力重建统一绑定表。
     pub(crate) fn with_installed_plugins(mut self) -> Self {
+        crate::plugin_package::cleanup_pending();
         self.plugins.refresh();
         self.finish()
     }
@@ -791,7 +579,7 @@ fn path() -> Option<&'static Path> {
 
 /// 给设置窗口显示展开后的路径，必要时显示配置文件的标准位置。
 pub fn path_label() -> std::borrow::Cow<'static, str> {
-    path().map(Path::to_string_lossy).unwrap_or_else(|| r"%APPDATA%\KeyHelm\KeyHelm.ini".into())
+    path().map(Path::to_string_lossy).unwrap_or_else(|| r"%APPDATA%\KeyHelm\KeyHelm.toml".into())
 }
 
 #[cfg(test)]
@@ -803,12 +591,22 @@ mod tests {
 
     #[test]
     fn scoped_maps_round_trip_without_changing_global_maps() {
-        let cfg = Config::from_text(concat!(
-            "[map]\n1 = ctrl+j > left\n",
-            "[map.app.8]\naction = right\nexe = C:/Tools/My Editor.exe\n",
-            "class = Editor Widget [文档]\ntrigger = ctrl+j\n",
-            "[map.app.3]\nclass = CabinetWClass\ntrigger = ctrl+j\naction = down\n",
-        ));
+        let cfg = Config::from_text(r#"
+[[map]]
+trigger = "ctrl+j"
+action = "left"
+
+[[map]]
+class = "CabinetWClass"
+trigger = "ctrl+j"
+action = "down"
+
+[[map]]
+action = "right"
+exe = "C:/Tools/My Editor.exe"
+class = "Editor Widget [文档]"
+trigger = "ctrl+j"
+"#);
         assert!(cfg.errors.is_empty(), "{:?}", cfg.errors);
         assert_eq!(cfg.maps, [("ctrl+j".into(), "left".into())]);
         assert_eq!(cfg.scoped_maps.len(), 2);
@@ -822,20 +620,25 @@ mod tests {
 
     #[test]
     fn scoped_maps_without_an_application_or_class_never_become_global() {
-        let cfg = Config::from_text("[map.app.1]\ntrigger = ctrl+j\naction = right\n");
+        let cfg = Config::from_text("[[map]]\nexe = \"\"\ntrigger = \"ctrl+j\"\naction = \"right\"");
         assert!(cfg.maps.is_empty());
         assert!(cfg.scoped_maps.is_empty());
         assert!(cfg.table.maps.is_empty());
         assert_eq!(cfg.errors.len(), 1);
-        assert!(cfg.errors[0].contains("[map.app.1]"));
+        assert!(cfg.errors[0].contains("[[map]] 1"));
     }
 
     #[test]
     fn scoped_command_references_follow_renames_and_block_removal() {
-        let mut cfg = Config::from_text(concat!(
-            "[command.user.notes]\naction = {run:notepad.exe}\n",
-            "[map.app.1]\nexe = Explorer.exe\ntrigger = ctrl+j\naction = {command:user.notes}\n",
-        ));
+        let mut cfg = Config::from_text(r#"
+[command."user.notes"]
+program = "notepad.exe"
+
+[[map]]
+exe = "Explorer.exe"
+trigger = "ctrl+j"
+action = "{command:user.notes}"
+"#);
         assert!(cfg.remove_user_command("user.notes").is_err());
         let notes = cfg.user_command("user.notes").unwrap().clone();
         cfg.save_user_command(Some("user.notes"), "user.editor", notes, Vec::new()).unwrap();
@@ -867,7 +670,7 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.0.join("private").join(FILE);
         let initial = Config::default().to_text();
-        let revised = Config::from_text("[ui]\ntheme = dark\n").to_text();
+        let revised = Config::from_text("[ui]\ntheme = \"dark\"\n").to_text();
         replace_config(&path, initial.as_bytes()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), initial);
         replace_config(&path, revised.as_bytes()).unwrap();
@@ -879,7 +682,7 @@ mod tests {
     fn save_failure_preserves_the_old_config_and_cleans_its_temp() {
         let dir = TestDir::new();
         let path = dir.0.join(FILE);
-        let initial = b"[ui]\ntheme = dark\n";
+        let initial = b"[ui]\ntheme = \"dark\"\n";
         fs::write(&path, initial).unwrap();
         // 模拟另一个程序持有配置，允许读取和写入，但拒绝删除或重命名。
         let lock = fs::OpenOptions::new()
@@ -949,10 +752,14 @@ mod tests {
         c.pill = [200, 10, 10, 255];
         c.ink = [1, 2, 3, 255];
         c.tile = [9, 8, 7];
+        let command = UserCommand::from_fields(
+            "powershell.exe", r#"-File "D:\My Scripts\English.ps1" "value=1>0""#, true,
+        ).unwrap();
+        c.save_user_command(None, "user.script", command, Vec::new()).unwrap();
         c.maps = vec![
             ("ctrl+j".into(), "{mouse:wheel:2}".into()),
             ("capslock".into(), "esc".into()),
-            ("esc*2 [pass]".into(), r#"{run:powershell.exe -File "D:\My Scripts\English.ps1" "value=1>0"}"#.into()),
+            ("esc*2 [pass]".into(), "{command:user.script}".into()),
             ("lwin+c".into(), "alt+f4".into()),
             ("rwin+c".into(), "right".into()),
         ];
@@ -968,18 +775,25 @@ mod tests {
         let mut cmd = UserCommand::from_fields("powershell.exe", args, true).unwrap();
         cmd.display_name = "执行任务".into();
         assert_eq!(cmd.fields(), ("powershell.exe", args.into()));
-        let mut cfg = Config::from_text(&format!(
-            "[plugins]\nscreen_search = false\n[command.user.say]\nkind = script\nname = 执行任务\naction = {{run:powershell.exe {args}}}\n"
-        ));
+        let mut cfg = Config::from_text(r#"
+map = []
+
+[plugins]
+screen_search = false
+
+[command."user.say"]
+name = "执行任务"
+program = "powershell.exe"
+args = ["-NoProfile", "-NonInteractive", "-File", 'D:\自动 操作\say}.PS1', "-Name", "中文 名", "", 'a"b']
+"#);
         assert_eq!(cfg.user_command("user.say"), Some(&cmd));
         cfg.save_user_command(Some("user.say"), "user.say", cmd.clone(), vec!["任务 脚本".into(), "Say".into(), "say".into()]).unwrap();
         cfg.set_command_aliases("screen_search/grid", vec!["九宫格".into()]).unwrap();
         cfg.maps.push(("ctrl+j".into(), "{command:user.say}".into()));
         let mut cfg = cfg.finish();
         assert_eq!(cfg.command_aliases("user.say"), ["任务 脚本", "Say"]);
-        assert!(cfg.to_text().contains("name = 执行任务\n"));
+        assert!(cfg.to_text().contains("name = \"执行任务\"\n"));
         assert!(cfg.remove_user_command("user.say").is_err());
-        assert!(!cfg.to_text().contains("kind = script"));
         assert_eq!(Config::from_text(&cfg.to_text()), cfg);
         assert_eq!(cfg.user_command("user.say"), Some(&cmd));
         assert!(cfg.table.maps.iter().any(|mapping| mapping.command_id() == Some("user.say")));
@@ -992,11 +806,26 @@ mod tests {
 
     #[test]
     fn renaming_a_user_command_rewrites_exact_shortcut_references() {
-        let mut cfg = Config::from_text(
-            "[command.user.old]\naction = {run:notepad.exe}\naliases = 笔记\n\
-             [command.user.other]\naction = {run:calc.exe}\n\
-             [map]\n1 = f7 > {command:user.old}\n2 = leader+j*2 [pass] > {command:user.old}\n3 = f8 > {command:user.other}\n"
-        );
+        let mut cfg = Config::from_text(r#"
+[command."user.old"]
+program = "notepad.exe"
+aliases = ["笔记"]
+
+[command."user.other"]
+program = "calc.exe"
+
+[[map]]
+trigger = "f7"
+action = "{command:user.old}"
+
+[[map]]
+trigger = "leader+j*2 [pass]"
+action = "{command:user.old}"
+
+[[map]]
+trigger = "f8"
+action = "{command:user.other}"
+"#);
         let command = cfg.user_command("user.old").unwrap().clone();
         let before = cfg.clone();
         assert!(cfg.save_user_command(Some("user.old"), "user.other", command.clone(), vec![]).is_err());
@@ -1019,54 +848,224 @@ mod tests {
     }
 
     #[test]
-    fn legacy_migration_keeps_arguments_and_skips_occupied_ids() {
-        let old = r#"{run:powershell.exe -NoProfile -NonInteractive -File "D:\My Scripts\task.ps1" "value=>" ""}"#;
-        let cfg = Config::from_text(&format!(
-            "[command.user.migrated-1]\naction = {{run:notepad.exe}}\n[map]\n1 = f7 > {{command:user.migrated-2}}\n2 = f8*2 [pass] > {old}\n3 = f9 > {{plugin:grid/open}}"
-        ));
-        assert_eq!(cfg.maps[1], ("f8*2 [pass]".into(), "{command:user.migrated-3}".into()));
-        assert_eq!(cfg.maps[2].1, "{command:screen_search/grid}");
-        assert_eq!(cfg.user_command("user.migrated-1").unwrap().run.program, "notepad.exe");
-        assert!(cfg.user_command("user.migrated-2").is_none());
-        let migrated = cfg.user_command("user.migrated-3").unwrap();
-        assert_eq!(*migrated.run, keys::parse_run(old, true).unwrap().unwrap());
-        assert_eq!(cfg, Config::from_text(&cfg.to_text()));
+    fn malformed_toml_is_reported_and_never_rewritten_by_loading() {
+        let dir = TestDir::new();
+        let path = dir.0.join(FILE);
+        let malformed = "[ui]\ntheme = \"dark\n";
+        fs::write(&path, malformed).unwrap();
+
+        let config = Config::load_at(&path).with_installed_plugins();
+        assert_eq!(config.theme, Theme::Light);
+        assert_eq!(config.errors.len(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
+    }
+
+    #[test]
+    fn omitted_shortcuts_keep_defaults_and_explicit_empty_shortcuts_round_trip() {
+        assert_eq!(Config::from_text("").maps, Config::default_maps());
+        let config = Config::from_text("map = []");
+        assert!(config.maps.is_empty());
+        assert_eq!(Config::from_text(&config.to_text()), config);
+    }
+
+    #[test]
+    fn plugin_settings_round_trip_with_literal_ids_and_unicode() {
+        let config = Config::from_text(r#"
+[plugins]
+"example.demo" = false
+
+[plugin."example.demo"]
+name = "  文档 \"标题\"  "
+enabled = true
+limit = 42
+"#);
+        assert!(config.errors.is_empty());
+        assert!(!config.plugins.requested("example.demo"));
+        let values = &config.plugin_values["example.demo"];
+        assert_eq!(values["name"], "  文档 \"标题\"  ");
+        assert_eq!(values["enabled"], "true");
+        assert_eq!(values["limit"], "42");
+        assert_eq!(Config::from_text(&config.to_text()), config);
+    }
+
+    /// 固定清单独立于插件状态，序列化保留顺序和 Unicode 路径。
+    #[test]
+    fn home_preferences_round_trip_even_when_a_provider_is_disabled_or_absent() {
+        let config = Config::from_text(r#"
+[plugins]
+pinned_apps = false
+[launcher_home]
+order = ["fixture.recent", "pinned_apps", "fixture.recent", "invalid"]
+hidden = ["pinned_apps", 3, "fixture.bookmarks"]
+"#);
+        assert_eq!(config.home.order, ["fixture.recent", "pinned_apps"]);
+        assert_eq!(config.home.hidden.into_iter().collect::<Vec<_>>(), ["fixture.bookmarks", "pinned_apps"]);
+        let original = Config::from_text(r#"
+[plugins]
+pinned_apps = false
+[launcher_home]
+order = ["fixture.recent", "pinned_apps"]
+hidden = ["pinned_apps", "fixture.bookmarks"]
+"#);
+        let mut loaded = Config::from_text(&original.to_text());
+        assert_eq!(loaded.home, original.home);
+        assert!(loaded.home_sections().is_empty());
+        loaded.plugins.set_enabled("pinned_apps", true);
+        let section = &loaded.home_sections()[0];
+        assert_eq!(section.id, "pinned_apps");
+        assert!(!section.visible);
+        loaded.set_home_section_visible("pinned_apps", true);
+        assert!(loaded.home_sections()[0].visible);
+    }
+
+    #[test]
+    fn home_sections_use_pins_then_ids_as_the_default_order() {
+        let mut sections = ["fixture.z", "pinned_apps", "fixture.a"].map(|id| HomeSection {
+            id, title: "", visible: true,
+        });
+        let mut prefs = HomePreferences::default();
+        prefs.sort_sections(&mut sections);
+        assert_eq!(sections.each_ref().map(|section| section.id), ["pinned_apps", "fixture.a", "fixture.z"]);
+        prefs.order = vec!["fixture.z".into(), "fixture.missing".into()];
+        prefs.sort_sections(&mut sections);
+        assert_eq!(sections.each_ref().map(|section| section.id), ["fixture.z", "pinned_apps", "fixture.a"]);
+    }
+
+    #[test]
+    fn pinned_apps_round_trip_while_disabled() {
+        let config = Config::from_text(r#"
+[plugins]
+pinned_apps = false
+
+[[pinned_apps]]
+path = 'C:\工具\编辑器.EXE'
+
+[[pinned_apps]]
+name = '便携终端'
+path = 'D:\Tools\Windows Terminal.lnk'
+
+[[pinned_apps]]
+path = 'D:\工作\资料'
+
+[[pinned_apps]]
+path = 'D:\工作\会议.md'
+
+[[pinned_apps]]
+path = 'D:\Tools\backup.ps1'
+"#);
+        assert!(config.errors.is_empty());
+        assert!(!config.plugins.requested("pinned_apps"));
+        assert_eq!(config.pinned_apps[0].name, "编辑器");
+        assert_eq!(config.pinned_apps[1].name, "便携终端");
+        assert_eq!(config.pinned_apps[2].name, "资料");
+        assert_eq!(config.pinned_apps[3].name, "会议.md");
+        assert_eq!(config.pinned_apps[4].name, "backup.ps1");
+        assert_eq!(Config::from_text(&config.to_text()), config);
+    }
+
+    /// 单个无效条目和等价路径不会丢掉其他固定项或常规设置。
+    #[test]
+    fn pinned_apps_skip_invalid_and_duplicate_entries() {
+        let config = Config::from_text(r#"
+pinned_apps = [
+    { name = 'Notes', path = 'C:\Apps\Notes.exe' },
+    42,
+    { name = 7, path = 'C:\Apps\Calc.exe' },
+    { path = 'relative.exe' },
+    { path = 'c:/apps/notes.EXE' },
+    { path = 'D:\Apps\Editor.exe' },
+]
+[ui]
+theme = 'dark'
+"#);
+        assert_eq!(config.theme, Theme::Dark);
+        assert_eq!(config.pinned_apps.iter().map(|app| app.name.as_str()).collect::<Vec<_>>(), ["Notes", "Editor"]);
+        let config = Config::from_text("pinned_apps = 42\n[ui]\ntheme = 'dark'");
+        assert!(config.pinned_apps.is_empty());
+        assert_eq!(config.theme, Theme::Dark);
+    }
+
+    /// 清单达到上限时仍可取消固定，随后可以追加另一项。
+    #[test]
+    fn pinned_apps_limit_allows_removing_existing_entries() {
+        let mut config = Config::default();
+        for index in 0..MAX_PINS {
+            let app = PinnedApp::new("", format!(r"C:\Tools\app{index}.exe").into()).unwrap();
+            assert!(config.add_pinned_app(app));
+        }
+        let extra = PinnedApp::new("", PathBuf::from(r"C:\Tools\extra.exe")).unwrap();
+        assert!(!config.add_pinned_app(extra.clone()));
+        let first = Path::new(r"c:\tools\app0.EXE");
+        assert!(config.remove_pinned_app(first));
+        assert!(!config.remove_pinned_app(first));
+        assert!(config.add_pinned_app(extra));
+        assert_eq!(config.pinned_apps[0].name, "app1");
+        assert_eq!(config.pinned_apps.last().unwrap().name, "extra");
+    }
+
+    /// 切换固定项时使用磁盘上的其他设置，语法错误时保留原文并报错。
+    #[test]
+    fn pinned_apps_changes_refuse_malformed_config() {
+        let dir = TestDir::new();
+        let path = dir.0.join(FILE);
+        let config = Config::default();
+        assert_eq!(config.read_for_pin_change_at(&path).unwrap(), config);
+        fs::write(&path, "[ui]\ntheme = 'dark'").unwrap();
+        assert_eq!(config.read_for_pin_change_at(&path).unwrap().theme, Theme::Dark);
+        let malformed = "[ui]\ntheme = 'dark";
+        fs::write(&path, malformed).unwrap();
+        let error = config.read_for_pin_change_at(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
     }
 
     #[test]
     fn theme_defaults_to_light_and_rejects_unknown_values() {
         assert_eq!(Config::default().theme, Theme::Light);
-        assert_eq!(Config::from_text("[ui]\nlang = en").theme, Theme::Light);
-        assert_eq!(Config::from_text("[ui]\ntheme = DARK").theme, Theme::Dark);
-        assert_eq!(Config::from_text("[ui]\ntheme = light").theme, Theme::Light);
-        assert_eq!(Config::from_text("[ui]\ntheme = sepia").theme, Theme::Light);
-        assert!(Config::default().to_text().contains("theme = light\n"));
-        assert!(Config::from_text("[ui]\ntheme = dark").to_text().contains("theme = dark\n"));
+        assert_eq!(Config::from_text("[ui]\nlang = \"en\"").theme, Theme::Light);
+        assert_eq!(Config::from_text("[ui]\ntheme = \"DARK\"").theme, Theme::Dark);
+        assert_eq!(Config::from_text("[ui]\ntheme = \"light\"").theme, Theme::Light);
+        assert_eq!(Config::from_text("[ui]\ntheme = \"sepia\"").theme, Theme::Light);
+        assert!(Config::default().to_text().contains("theme = \"light\"\n"));
+        assert!(Config::from_text("[ui]\ntheme = \"dark\"").to_text().contains("theme = \"dark\"\n"));
     }
 
     #[test]
-    fn launcher_defaults_for_existing_configs_and_can_be_disabled() {
-        assert_eq!(Config::from_text("[keys]\nleader = space").launcher, Config::default().launcher);
-        let disabled = Config::from_text("[keys]\nlauncher = none");
+    fn launcher_defaults_when_missing_and_can_be_disabled() {
+        assert_eq!(Config::from_text("[keys]\nleader = \"space\"").launcher, Config::default().launcher);
+        let disabled = Config::from_text("[keys]\nlauncher = \"none\"");
         assert!(disabled.launcher.is_none());
         assert!(Config::from_text(&disabled.to_text()).launcher.is_none());
     }
 
     #[test]
     fn plugins_default_to_enabled_and_round_trip_the_switch() {
-        let app_search = OFFICIAL[0].id;
-        let old = Config::from_text("[keys]\nlauncher = ctrl+space");
+        let app_search = "app_search";
+        let old = Config::from_text("[keys]\nlauncher = \"ctrl+space\"");
         assert!(old.plugins.requested(app_search));
-        let off = Config::from_text("[PLUGINS]\nAPP_SEARCH = False\nother = false\napp_search = invalid");
+        let off = Config::from_text("[plugins]\napp_search = false\nother = false");
         assert!(!off.plugins.requested(app_search));
         assert_eq!(Config::from_text(&off.to_text()).plugins, off.plugins);
-        let on = Config::from_text("[plugins]\napp_search = false\napp_search = TRUE");
+        let on = Config::from_text("[plugins]\napp_search = true");
         assert!(on.plugins.requested(app_search));
     }
 
     #[test]
     fn disabling_screen_labels_preserves_both_mode_bindings() {
-        let text = "[map]\n1 = ctrl+g > {keyhelm:grid}\n2 = ctrl+h > {keyhelm:hints}\n3 = leader+j > down\n4 = f8 > {plugin:grid/open}";
+        let text = r#"
+[[map]]
+trigger = "ctrl+g"
+action = "{command:screen_search/grid}"
+[[map]]
+trigger = "ctrl+h"
+action = "{command:screen_search/open}"
+[[map]]
+trigger = "leader+j"
+action = "down"
+[[map]]
+trigger = "f8"
+action = "{command:screen_search/grid}"
+"#;
         let default = Config::from_text(text);
         assert!(default.plugins.mode_enabled(keys::Builtin::Grid));
         assert_eq!(default.table.maps.len(), 4);
@@ -1084,7 +1083,16 @@ mod tests {
 
     #[test]
     fn ordinary_command_binding_works_without_advanced_remapping() {
-        let input = "[plugins]\nremap = false\n[map]\n1 = f8 > {keyhelm:grid}\n2 = f9 > left\n";
+        let input = r#"
+[plugins]
+remap = false
+[[map]]
+trigger = "f8"
+action = "{command:screen_search/grid}"
+[[map]]
+trigger = "f9"
+action = "left"
+"#;
         let config = Config::from_text(input);
         assert!(!config.plugins.remap_enabled());
         assert_eq!(config.table.maps.len(), 1);
@@ -1093,10 +1101,32 @@ mod tests {
 
     #[test]
     fn bad_values_fall_back_and_bad_maps_are_reported() {
-        let c = Config::from_text(
-            "[keys]\ntrigger = nope\nmove = nope\nleader = none\nleader_wait = 9999\n[mouse]\nspeed = abc\n[style]\nsize = 9999\nmask = #zz\ntile = #1a2b3c\nlabel_alpha = 300\n\
-             [map]\n7 = ctrl+j > left\n2 = space+nope > left\n3 = ctrl+k > nope\n4 = ctrl+m\n",
-        );
+        let c = Config::from_text(r##"
+[keys]
+trigger = "nope"
+move = "nope"
+leader = "none"
+leader_wait = 9999
+
+[mouse]
+speed = 100
+
+[style]
+size = 9999
+mask = "#zz"
+tile = "#1a2b3c"
+label_alpha = 300
+
+[[map]]
+trigger = "space+nope"
+action = "left"
+[[map]]
+trigger = "ctrl+k"
+action = "nope"
+[[map]]
+trigger = "ctrl+j"
+action = "left"
+"##);
         assert_eq!(c.trigger, 0x5C);
         assert_eq!(c.move_key, 0x5C);
         assert_eq!(c.tile, [0x1A, 0x2B, 0x3C]);

@@ -3,8 +3,16 @@
 use std::ffi::c_void;
 
 pub const SYMBOL: &[u8] = b"keyhelm_search_v1\0";
+/// 可选的搜索后端状态入口，旧版插件没有该符号时按可用处理。
+pub const STATUS_SYMBOL: &[u8] = b"keyhelm_search_status_v1\0";
 pub const FILE: u8 = 1;
 pub const SHELL: u8 = 2;
+
+pub const STATUS_READY: u8 = 0;
+pub const STATUS_UNAVAILABLE: u8 = 1;
+
+/// 返回搜索后端当前是否可用。该函数必须快速返回，不能在 UI 线程执行长时间扫描。
+pub type Status = unsafe extern "C" fn() -> u8;
 
 /// 创建会话时转移唤醒句柄的所有权。最后一个使用者调用 release，回调可能在后台线程执行。
 #[repr(C)]

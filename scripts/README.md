@@ -1,15 +1,15 @@
 # KeyHelm 发布脚本
 
-在仓库根目录执行 `pwsh -NoProfile -File .\scripts\build-release.ps1`，会编译宿主和四个官方插件，在 `target\release` 生成 `KeyHelm.exe`，并在 `target\release\plugins` 生成 ZIP。屏幕标签插件 `screen_search` 同时提供九宫格。默认产物适合本地开发和离线验证。
+在仓库根目录执行 `pwsh -NoProfile -File .\scripts\build-release.ps1`，会编译宿主和官方插件，在 `target\release` 生成 `KeyHelm.exe`，并在 `target\release\plugins` 生成 ZIP。屏幕标签插件 `screen_search` 同时提供九宫格。默认产物适合本地开发和离线验证。
 
-四个新 ZIP 全部发布后，脚本会清理同目录的旧版官方 ZIP 和已退役的 `grid` 发布包。Cargo 的构建缓存继续用于增量编译。
+各个新 ZIP 全部发布后，脚本会清理同目录的旧版官方 ZIP 和已退役的 `grid` 发布包。Cargo 的构建缓存继续用于增量编译。
 
-已安装旧版 `screen_search` 时，可以导入同为 `0.1.0` 的新包升级。若旧版 DLL 正在使用，重启 KeyHelm 后即可使用九宫格。
+本地构建的官方插件使用 TOML 清单。正在使用中的插件需重启 KeyHelm 后才会加载更新。
 
 ## GitHub 自动发布
 
-- `v0.1.0` 这类标签发布 Windows x64 宿主 EXE 和四个官方插件。标签须对应 `Cargo.toml` 里的宿主版本。
-- `plugin-mouse-v0.1.0` 这类标签只发布对应的官方插件 ZIP。标签须对应插件清单和 Cargo 包的版本。单插件 Release 保持主程序的最新版下载链接指向宿主 Release。
+- `vX.Y.Z` 格式的标签发布 Windows x64 宿主 EXE 和官方插件。标签须对应 `Cargo.toml` 里的宿主版本。
+- `plugin-mouse-vX.Y.Z` 格式的标签只发布对应的官方插件 ZIP。标签须对应插件清单和 Cargo 包的版本。单插件 Release 保持主程序的最新版下载链接指向宿主 Release。
 - 发布工作流校验 Release 草稿的附件，然后公开 Release，最后更新 `main` 上的 `plugin-index.json`。重跑「Release」工作流时可填写现有标签，流程会续传草稿并保留已发布版本的附件和历史地址。
 - 可以在仓库 Actions Secrets 中配置 `KEYHELM_PLUGIN_SIGNING_KEY_PEM`，值为 ECDSA P-256 PKCS#8 私钥 PEM。后续单插件发布要使用同一把密钥，才能让签名宿主验证它。缺少此 secret 时生成无签名插件包。GitHub Release 工作流使用仓库自带的 `GITHUB_TOKEN`，权限由工作流配置。
 
@@ -31,7 +31,7 @@ pwsh -NoProfile -File .\scripts\build-release.ps1 -SigningKeyPem 'D:\keys\keyhel
 
 私钥留在签名进程，传给 Cargo 的只有 P-256 公钥坐标。正式宿主在安装时验证 ZIP 中的 `signature.bin`，也会在加载 DLL 前复验安装后的文件。签名同时覆盖清单和 DLL，密钥更换时需要成套发布宿主和插件包。
 
-ZIP 使用 STORE 条目，根目录包含 `manifest.ini`、`plugin.dll`，签名包另有 `signature.bin`。ZIP 可以原样离线导入，也可以上传到 GitHub Releases，通过附件的 HTTPS 下载地址安装。
+ZIP 使用 STORE 条目，根目录包含 `manifest.toml`、`plugin.dll`，签名包另有 `signature.bin`。ZIP 可以原样离线导入，也可以上传到 GitHub Releases，通过附件的 HTTPS 下载地址安装。
 
 如果现有 `KeyHelm.exe` 正在运行，可用 `-TargetDir .\target\signed-release` 将这次构建和 ZIP 放进独立目录。
 

@@ -5,14 +5,19 @@ use std::time::{Duration, Instant};
 
 use egui::{Context, Key, Ui};
 
-use crate::commands::{self, CommandRow, ResultCommand};
+use crate::commands::{self, AppTarget, CommandRow, ResultCommand};
 use crate::config::Config;
+use crate::home_plugins;
 use crate::keys::tr;
 use crate::main_push::{self, Item, Job, Selection, Target};
+use crate::pinned_apps::PinnedApp;
 use crate::plugin_panel::Panel;
-use crate::search::{self, SearchChange, SearchResponse, SearchResult, SearchSession};
+use crate::search::{
+    self, SearchAvailability, SearchChange, SearchResponse, SearchResult, SearchSession,
+};
 
-mod icons;
+mod home;
+pub(crate) mod icons;
 use icons::IconLoader;
 
 const LIMIT: usize = 10;
@@ -29,6 +34,14 @@ pub(crate) enum Action {
     Escape,
     Run(Arc<str>),
     Panel(Panel),
+    SetPinned(PinnedApp, bool),
+    ManagePins,
+}
+
+enum OpenOutcome {
+    Opened,
+    Failed,
+    Missing(AppTarget),
 }
 
 struct PushSearch {
@@ -64,13 +77,14 @@ pub(crate) struct Launcher {
     results: Vec<SearchResult>,
     list: ListState,
     icons: Option<IconLoader>,
+    home: home::Home,
     focus: bool,
     explicit_push: Option<Target>,
     push: Option<PushSearch>,
-    opening: Option<mpsc::Receiver<bool>>,
+    opening: Option<mpsc::Receiver<OpenOutcome>>,
+    home_selection: Option<(String, Job<u8>)>,
     note: Option<&'static str>,
     composing: bool,
-    pending_space: bool,
 }
 
 /// 标记与当前启动器绑定的后台会话。关闭窗口后唤醒回调通知插件取消。
@@ -92,7 +106,7 @@ impl Launcher {
         let sessions = cfg
             .plugins
             .open_search(search_wake(ctx, Arc::downgrade(&lifetime)));
-        Self {
+        let mut launcher = Self {
             previous,
             lifetime,
             sessions,
@@ -102,64 +116,25 @@ impl Launcher {
             results: Vec::new(),
             list: ListState::Current,
             icons: None,
+            home: home::Home::default(),
             focus: true,
             explicit_push: None,
             push: None,
             opening: None,
+            home_selection: None,
             note: None,
             composing: false,
-            pending_space: false,
-        }
-    }
-
-    /// Remap 的 Leader 空格可能仍以原生事件到达搜索框。把它的文字留到抬起再提交。
-    pub(crate) fn filter_space_input(
-        &mut self,
-        ctx: &Context,
-        input: &mut egui::RawInput,
-        enabled: bool,
-    ) {
-        use egui::Event;
-
-        let editing =
-            self.focus || ctx.memory(|memory| memory.has_focus(egui::Id::unique(SEARCH_INPUT_ID)));
-        if !enabled || !input.focused || !editing {
-            self.pending_space = false;
-            return;
-        }
-
-        let mut from_space_press = false;
-        input.events.retain_mut(|event| {
-            // egui-winit 在同一批事件里先发送按键，再发送对应文字。
-            let follows_space = std::mem::take(&mut from_space_press);
-            match event {
-                Event::Key {
-                    key: Key::Space, pressed: true, modifiers, ..
-                } if !modifiers.alt && !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd => {
-                    from_space_press = true;
-                    false
-                }
-                Event::Text(text) if follows_space && text.as_str() == " " => {
-                    self.pending_space = true;
-                    false
-                }
-                Event::Key { key: Key::Space, pressed: false, .. }
-                    if std::mem::take(&mut self.pending_space) =>
-                {
-                    *event = Event::Text(" ".to_owned());
-                    true
-                }
-                Event::WindowFocused(false) => {
-                    self.pending_space = false;
-                    true
-                }
-                _ => true,
-            }
-        });
+        };
+        launcher.home.sync(cfg);
+        launcher
     }
 
     /// 重开当前搜索提供者，停用或刷新插件时让旧任务失效。
     pub(crate) fn apply_config(&mut self, cfg: &Config, providers_changed: bool, ctx: &Context) {
+        self.home.sync(cfg);
+        if self.home_selection.as_ref().is_some_and(|(id, _)| !self.home.contains(id)) {
+            self.home_selection = None;
+        }
         if providers_changed {
             self.lifetime = Arc::new(());
             self.sessions = cfg
@@ -173,6 +148,13 @@ impl Launcher {
         self.push = None;
         self.rows = commands::rows(cfg);
         self.refresh(cfg, ctx, true);
+    }
+
+    /// 固定操作只刷新首页和反馈，搜索词、结果和当前选择继续使用原状态。
+    pub(crate) fn apply_pins(&mut self, cfg: &Config, note: &'static str) {
+        self.home.sync(cfg);
+        self.note = Some(note);
+        self.focus = true;
     }
 
     /// 从命令或快捷键进入此插件的动态搜索。
@@ -304,6 +286,25 @@ impl Launcher {
                 session.search("", 0);
             }
             search::command_results(&self.rows, command, LIMIT)
+        } else if let Some(query) = query.strip_prefix('/') {
+            // 进入文件搜索时才读取插件缓存的 Everything 状态。
+            self.note = self.file_search_note(cfg.is_en());
+            // 去掉启动器的文件范围前缀，保留 Everything 查询本身的语法。
+            let query = query.trim_start();
+            let mut files = Vec::new();
+            for session in &mut self.sessions {
+                if !session.file_scope() {
+                    continue;
+                }
+                let SearchResponse { results, loading: pending } =
+                    session.search(query, LIMIT - files.len());
+                loading |= pending;
+                files.extend(results.into_iter().take(LIMIT - files.len()));
+                if files.len() == LIMIT {
+                    break;
+                }
+            }
+            files
         } else if query.is_empty() {
             for session in &mut self.sessions {
                 session.search("", 0);
@@ -314,6 +315,9 @@ impl Launcher {
             // 应用结果优先，命令始终可通过 @ 检索。
             let mut apps = Vec::new();
             for session in &mut self.sessions {
+                if session.file_scope() {
+                    continue;
+                }
                 let SearchResponse { results, loading: pending } =
                     session.search(query, LIMIT - apps.len());
                 loading |= pending;
@@ -340,6 +344,22 @@ impl Launcher {
         self.selected = selection
             .and_then(|command| self.results.iter().position(|row| row.command == command))
             .unwrap_or(0);
+    }
+
+    /// 依赖缺失时给出一次稳定提示，文件范围查询仍可在 Everything 启动后重试。
+    fn file_search_note(&self, en: bool) -> Option<&'static str> {
+        self.sessions
+            .iter()
+            .find(|session| {
+                session.file_scope() && session.availability() == SearchAvailability::Unavailable
+            })
+            .map(|_| {
+                tr(
+                    en,
+                    "文件搜索需要安装并运行 Everything。",
+                    "File search requires Everything to be installed and running.",
+                )
+            })
     }
 
     /// 屏幕上的行数。
@@ -369,7 +389,7 @@ impl Launcher {
     fn status(&self, en: bool) -> Option<&'static str> {
         if let Some(note) = self.note {
             Some(note)
-        } else if self.opening.is_some() {
+        } else if self.opening.is_some() || self.home_selection.is_some() {
             Some(tr(en, "正在打开…", "Opening…"))
         } else if self.count() == 0
             && self.settled()
@@ -383,15 +403,38 @@ impl Launcher {
 
     /// 消费完成的后台请求。过期任务与已关闭面板无法更新当前视图。
     fn poll(&mut self, cfg: &Config, ctx: &Context) -> Action {
+        if let Some(result) = self.home_selection.as_ref().and_then(|(_, job)| job.try_take()) {
+            let (plugin, _) = self.home_selection.take().unwrap();
+            match result {
+                keyhelm_plugin_api::home::DISMISS => return Action::Dismiss,
+                keyhelm_plugin_api::home::KEEP => {
+                    self.home.reload(&plugin);
+                    self.focus = true;
+                }
+                _ => {
+                    self.note = Some(tr(cfg.is_en(), "无法执行首页项目", "Could not open the home item"));
+                    self.focus = true;
+                }
+            }
+        }
         if let Some(opening) = &self.opening {
             match opening.try_recv() {
-                Ok(true) => return Action::Dismiss,
-                Ok(false) | Err(mpsc::TryRecvError::Disconnected) => {
+                Ok(OpenOutcome::Opened) => return Action::Dismiss,
+                Ok(OpenOutcome::Missing(target)) => {
+                    self.opening = None;
+                    self.home.mark_missing(target);
+                    self.note = Some(tr(
+                        cfg.is_en(),
+                        "路径已失效，可在「固定项目」中重新定位。",
+                        "Path unavailable. Locate it again in Pinned items.",
+                    ));
+                }
+                Ok(OpenOutcome::Failed) | Err(mpsc::TryRecvError::Disconnected) => {
                     self.opening = None;
                     self.note = Some(tr(
                         cfg.is_en(),
-                        "无法启动所选应用",
-                        "Could not launch the selected app",
+                        "无法打开所选项目",
+                        "Could not open the selected item",
                     ));
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -482,16 +525,36 @@ impl Launcher {
         let Some(command) = self.results.get(index).map(|row| row.command.clone()) else {
             return Action::Keep;
         };
-        if let ResultCommand::Registered(id) = command {
-            return self.command(cfg, id, ctx);
+        match command {
+            ResultCommand::Registered(id) => self.command(cfg, id, ctx),
+            ResultCommand::Open(target) => {
+                self.open(cfg, target, false, ctx);
+                Action::Keep
+            }
         }
-        if self.opening.is_none() {
+    }
+
+    /// 文件存在性检查和 Shell 启动都交给后台，避免移动盘或网络路径阻塞输入。
+    fn open(&mut self, cfg: &Config, target: AppTarget, pinned: bool, ctx: &Context) {
+        if self.opening.is_none() && self.home_selection.is_none() {
+            self.note = None;
             let (tx, rx) = mpsc::channel();
             let wake = ctx.clone();
             if std::thread::Builder::new()
                 .name("launcher-open".into())
                 .spawn(move || {
-                    let _ = tx.send(command.execute());
+                    let missing = pinned && matches!(
+                        &target,
+                        AppTarget::File(path) if std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    );
+                    let outcome = if missing {
+                        OpenOutcome::Missing(target)
+                    } else if ResultCommand::Open(target).execute() {
+                        OpenOutcome::Opened
+                    } else {
+                        OpenOutcome::Failed
+                    };
+                    let _ = tx.send(outcome);
                     wake.request_repaint();
                 })
                 .is_ok()
@@ -500,12 +563,16 @@ impl Launcher {
             } else {
                 self.note = Some(tr(
                     cfg.is_en(),
-                    "无法启动所选应用",
-                    "Could not launch the selected app",
+                    "无法打开所选项目",
+                    "Could not open the selected item",
                 ));
             }
         }
-        Action::Keep
+    }
+
+    /// 是否有尚未提交的输入法组词，供宿主决定 Space 的优先级。
+    pub(crate) fn composing(&self) -> bool {
+        self.composing
     }
 
     /// 绘制统一搜索区。IME 未提交期间原生的 Enter 和方向键保留给输入法；
@@ -531,13 +598,7 @@ impl Launcher {
         let mut composing = self.composing;
         ui.input(|input| {
             for event in &input.events {
-                #[cfg(test)]
-                if let egui::Event::Key { key, pressed, modifiers, .. } = event {
-                    crate::desktop_ui::test_note(&format!("key {key:?} pressed={pressed} {modifiers:?}"));
-                }
                 if let egui::Event::Ime(ime) = event {
-                    #[cfg(test)]
-                    crate::desktop_ui::test_note(&format!("ime {ime:?}"));
                     match ime {
                         egui::ImeEvent::Preedit { text, .. } => {
                             self.composing = !text.is_empty();
@@ -550,16 +611,29 @@ impl Launcher {
             }
         });
         // 先消费导航键，搜索输入框仍获得所有编辑键。
+        let popup_open = egui::Popup::is_any_open(&ctx);
         let navigate = !(composing || self.composing);
+        let home_focused = self.input.is_empty() && self.home.focused();
+        let can_pin = cfg.plugins.pinned_apps_enabled();
         let take = |input: &mut egui::InputState, key: Key| {
-            (navigate || injected.contains(&key)) && input.consume_key(egui::Modifiers::NONE, key)
+            !popup_open && (navigate || injected.contains(&key))
+                && input.consume_key(egui::Modifiers::NONE, key)
         };
-        let (escape, up, down, enter) = ui.input_mut(|input| {
+        let (escape, up, down, enter, left, right, pin) = ui.input_mut(|input| {
+            // 忽略 Ctrl+D 的自动连发，长按一次只执行一次固定或取消固定。
+            let pin = can_pin && navigate && !popup_open && input.events.iter().any(|event| matches!(
+                event,
+                egui::Event::Key { key: Key::D, pressed: true, repeat: false, modifiers, .. }
+                    if modifiers.matches_exact(egui::Modifiers::CTRL)
+            )) && input.consume_key(egui::Modifiers::CTRL, Key::D);
             (
                 take(input, Key::Escape),
                 take(input, Key::ArrowUp),
                 take(input, Key::ArrowDown),
                 take(input, Key::Enter),
+                home_focused && take(input, Key::ArrowLeft),
+                home_focused && take(input, Key::ArrowRight),
+                pin,
             )
         });
 
@@ -582,8 +656,8 @@ impl Launcher {
                             .char_limit(384)
                             .hint_text(tr(
                                 en,
-                                "搜索应用，或输入 @ 搜索命令",
-                                "Search apps, or type @ for commands",
+                                "搜索应用，输入 / 搜索文件，或输入 @ 搜索命令",
+                                "Search apps, type / for files, or @ for commands",
                             )),
                     )
                 },
@@ -591,6 +665,9 @@ impl Launcher {
             .inner;
         if std::mem::take(&mut self.focus) {
             edit.request_focus();
+        }
+        if edit.clicked() || edit.changed() {
+            self.home.clear_selection();
         }
         if edit.changed() && !self.composing {
             self.refresh(cfg, &ctx, false);
@@ -606,6 +683,26 @@ impl Launcher {
             return Action::Escape;
         }
         let count = self.count();
+        let on_home = count == 0 && self.input.is_empty() && self.explicit_push.is_none();
+        self.home.poll(&ctx, on_home);
+        if on_home && self.home.available() {
+            let keys = home::Keys { up, down, left, right, enter };
+            match self.home.show(ui, &mut self.icons, keys, en) {
+                Some(home::Interaction::Open(target)) => self.open(cfg, target, true, &ctx),
+                Some(home::Interaction::Unpin(app)) => return Action::SetPinned(app, false),
+                Some(home::Interaction::Manage) => return Action::ManagePins,
+                Some(home::Interaction::Select { plugin, item }) => {
+                    if self.opening.is_none() && self.home_selection.is_none() {
+                        self.note = None;
+                        let wake = ctx.clone();
+                        let job = home_plugins::select(plugin.clone(), item, en, self.previous, move || wake.request_repaint());
+                        self.home_selection = Some((plugin, job));
+                    }
+                }
+                Some(home::Interaction::PageChanged) => edit.request_focus(),
+                None => {}
+            }
+        }
         if up {
             self.selected = self.selected.saturating_sub(1);
         }
@@ -617,6 +714,7 @@ impl Launcher {
         let previous = self.previous();
         let status = self.status(en);
         let mut clicked = None;
+        let mut pin_change = None;
         if count > 0 || status.is_some() {
             if self.push.is_none() && count > 0 {
                 IconLoader::update(&mut self.icons, &ctx, &self.results);
@@ -662,14 +760,52 @@ impl Launcher {
                                             } else {
                                                 None
                                             };
-                                            let button = match icon {
-                                                Some(image) => egui::Button::new((image, label)),
-                                                None => egui::Button::new(label),
+                                            // 用右侧弹性空白让内容靠左，整行仍可点击。
+                                            let mut button = match icon {
+                                                Some(image) => {
+                                                    egui::Button::new((image, label, egui::Atom::grow()))
+                                                }
+                                                None => egui::Button::new((label, egui::Atom::grow())),
                                             };
+                                            let path = if can_pin && !previous && self.push.is_none() {
+                                                self.results[index].command.icon_target().and_then(|target| match target {
+                                                    AppTarget::File(path) if PinnedApp::eligible_path(path) => Some(path),
+                                                    _ => None,
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            let pinned = path.is_some_and(|path| {
+                                                cfg.pinned_apps.iter().any(|app| app.path_eq(path))
+                                            });
+                                            if pinned {
+                                                button = button.right_text(tr(en, "已固定", "Pinned"));
+                                            }
                                             let row = ui.add_sized(
                                                 [ui.available_width(), 26.0],
                                                 button.selected(self.selected == index),
                                             );
+                                            if let Some(path) = path {
+                                                let mut change = pin && self.selected == index;
+                                                row.context_menu(|ui| {
+                                                    let label = if pinned {
+                                                        tr(en, "取消固定 · Ctrl+D", "Unpin · Ctrl+D")
+                                                    } else {
+                                                        tr(en, "固定到启动器 · Ctrl+D", "Pin to launcher · Ctrl+D")
+                                                    };
+                                                    if ui.button(label).clicked() {
+                                                        change = true;
+                                                        ui.close();
+                                                    }
+                                                });
+                                                if change {
+                                                    // 文件搜索的标题是完整路径，固定后默认用文件名。
+                                                    let name = if path.to_str() == Some(title) { "" } else { title };
+                                                    if let Some(app) = PinnedApp::new(name, path.clone()) {
+                                                        pin_change = Some(Action::SetPinned(app, !pinned));
+                                                    }
+                                                }
+                                            }
                                             if row.clicked() && !previous {
                                                 clicked = Some(index);
                                             }
@@ -697,6 +833,9 @@ impl Launcher {
             }
         }
 
+        if let Some(action) = pin_change {
+            return action;
+        }
         if (enter && count > 0 && !previous) || clicked.is_some() {
             return self.choose(cfg, clicked.unwrap_or(self.selected), &ctx);
         }
@@ -722,11 +861,15 @@ mod tests {
         ids: Vec<&'static str>,
         loading: bool,
         change: SearchChange,
+        file_scope: bool,
+        availability: SearchAvailability,
+        last_query: String,
     }
 
     impl SearchSession for SlowSearch {
-        fn search(&mut self, _query: &str, _limit: usize) -> SearchResponse {
-            let slow = self.0.borrow();
+        fn search(&mut self, query: &str, _limit: usize) -> SearchResponse {
+            let mut slow = self.0.borrow_mut();
+            slow.last_query = query.to_owned();
             SearchResponse {
                 results: slow
                     .ids
@@ -742,6 +885,14 @@ mod tests {
 
         fn poll(&mut self) -> SearchChange {
             std::mem::take(&mut self.0.borrow_mut().change)
+        }
+
+        fn file_scope(&self) -> bool {
+            self.0.borrow().file_scope
+        }
+
+        fn availability(&self) -> SearchAvailability {
+            self.0.borrow().availability
         }
     }
 
@@ -762,53 +913,31 @@ mod tests {
         action
     }
 
-    /// 用原生按键和文字事件模拟跨帧长按，检查搜索框收到的实际文字。
+    /// 搜索框按 Windows 输入法的事件顺序接收候选词，替换组词文本。
     #[test]
-    fn search_inserts_only_one_space_when_leader_is_released() {
-        let cfg = Config::from_text("[plugins]\napp_search=false\n");
+    fn search_replaces_preedit_with_the_committed_candidate() {
+        let cfg = Config::from_text("[plugins]\napp_search = false\nfile_search = false\n");
         let ctx = Context::default();
         let mut launcher = Launcher::new(&cfg, 0, &ctx);
-        let mut render = |events| {
-            let mut input = egui::RawInput { events, focused: true, ..Default::default() };
-            launcher.filter_space_input(&ctx, &mut input, true);
-            frame(&mut launcher, &cfg, &ctx, input.events, &[]);
-            launcher.text()
-        };
-        let press = || [key(Key::Space, true), egui::Event::Text(" ".to_owned())];
-        render(Vec::new());
-        assert_eq!(render(vec![egui::Event::Text("ab".to_owned())]), "ab");
-        assert_eq!(render(vec![key(Key::ArrowLeft, true), key(Key::ArrowLeft, false)]), "ab");
-        assert_eq!(render(press().to_vec()), "ab");
-        assert_eq!(render(press().into_iter().chain(press()).collect()), "ab");
-        assert_eq!(render(vec![key(Key::Space, false)]), "a b");
-        // 快速点按时，按下、文字、抬起可出现在同一帧。
-        assert_eq!(render(press().into_iter().chain([key(Key::Space, false)]).collect()), "a  b");
-    }
+        frame(&mut launcher, &cfg, &ctx, Vec::new(), &[]);
 
-    /// 窗口失焦会清除暂存空格，输入法提交和非按键产生的文字照常通过。
-    #[test]
-    fn search_space_filter_clears_on_focus_loss_and_preserves_ime_text() {
-        let cfg = Config::from_text("[plugins]\napp_search=false\n");
-        let ctx = Context::default();
-        let mut launcher = Launcher::new(&cfg, 0, &ctx);
-        let space = egui::Event::Text(" ".to_owned());
-        let down = key(Key::Space, true);
-        let up = key(Key::Space, false);
-        let mut input = egui::RawInput { focused: true, ..Default::default() };
-
-        input.events = vec![down.clone(), space.clone()];
-        launcher.filter_space_input(&ctx, &mut input, false);
-        assert_eq!(input.events, [down.clone(), space.clone()]);
-
-        let commit = egui::Event::Ime(egui::ImeEvent::Commit("候选".to_owned()));
-        input.events.extend([commit.clone(), egui::Event::WindowFocused(false), up.clone(), space.clone()]);
-        launcher.filter_space_input(&ctx, &mut input, true);
-        assert_eq!(input.events, [commit, egui::Event::WindowFocused(false), up, space]);
+        let preedit = |text: &str| egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: text.to_owned(),
+            active_range_chars: None,
+        });
+        frame(&mut launcher, &cfg, &ctx, vec![preedit("ni")], &[]);
+        assert_eq!(launcher.text(), "ni");
+        frame(&mut launcher, &cfg, &ctx, vec![
+            preedit(""),
+            egui::Event::Ime(egui::ImeEvent::Commit("你".to_owned())),
+        ], &[]);
+        assert_eq!(launcher.text(), "你");
+        assert!(!launcher.composing);
     }
 
     #[test]
     fn mapped_keys_navigate_while_the_ime_is_composing() {
-        let cfg = Config::from_text("[plugins]\napp_search=false\nscreen_search=false\n");
+        let cfg = Config::from_text("[plugins]\napp_search = false\nscreen_search = false\n");
         let ctx = Context::default();
         let mut launcher = Launcher::new(&cfg, 0, &ctx);
         launcher.debug_fill(3, false);
@@ -831,11 +960,19 @@ mod tests {
     #[test]
     fn native_keys_navigate_once_the_ime_has_committed() {
         // 两条名称含 wx 的命令，提交 wx 后列表里有两行可选。
-        let cfg = Config::from_text(concat!(
-            "[plugins]\napp_search=false\nscreen_search=false\n",
-            "[command.user.wx1]\nname = wx1\naction = {run:a.exe}\n",
-            "[command.user.wx2]\nname = wx2\naction = {run:b.exe}\n",
-        ));
+        let cfg = Config::from_text(r#"
+[plugins]
+app_search = false
+screen_search = false
+
+[command."user.wx1"]
+name = "wx1"
+program = "a.exe"
+
+[command."user.wx2"]
+name = "wx2"
+program = "b.exe"
+"#);
         let ctx = Context::default();
         let mut launcher = Launcher::new(&cfg, 0, &ctx);
         frame(&mut launcher, &cfg, &ctx, Vec::new(), &[]);
@@ -856,9 +993,101 @@ mod tests {
         assert_eq!(launcher.selected(), 1);
     }
 
+    /// 文件搜索保留查询正文，只调用文件范围内的会话。
+    #[test]
+    fn slash_routes_only_to_file_search() {
+        let cfg = Config::from_text("[plugins]\napp_search = false\nfile_search = false\nscreen_search = false\n");
+        let ctx = Context::default();
+        let apps = Rc::new(RefCell::new(Slow { ids: vec!["app"], ..Slow::default() }));
+        let files = Rc::new(RefCell::new(Slow {
+            ids: vec!["file"],
+            file_scope: true,
+            ..Slow::default()
+        }));
+        let mut launcher = Launcher::new(&cfg, 0, &ctx);
+        launcher.sessions = vec![Box::new(SlowSearch(apps.clone())), Box::new(SlowSearch(files.clone()))];
+        frame(&mut launcher, &cfg, &ctx, Vec::new(), &[]);
+
+        // 粘贴带空格和斜杠的 Everything 查询时，只移除开头的范围前缀。
+        frame(&mut launcher, &cfg, &ctx, vec![egui::Event::Text("/  docs/read me".into())], &[]);
+        assert_eq!(files.borrow().last_query, "docs/read me");
+        assert!(apps.borrow().last_query.is_empty());
+        assert_eq!(launcher.count(), 1);
+        assert_eq!(launcher.results[0].title, "file");
+    }
+
+    /// Everything 不可用时，仅在 `/` 搜索范围内显示依赖提示。
+    #[test]
+    fn everything_notice_only_appears_in_file_search() {
+        let cfg = Config::from_text("[ui]\nlang = \"en\"\n[plugins]\napp_search = false\nfile_search = false\n");
+        let ctx = Context::default();
+        let files = Rc::new(RefCell::new(Slow {
+            file_scope: true,
+            availability: SearchAvailability::Unavailable,
+            ..Slow::default()
+        }));
+        let mut launcher = Launcher::new(&cfg, 0, &ctx);
+        launcher.test_session(Box::new(SlowSearch(files.clone())));
+        let notice = Some("File search requires Everything to be installed and running.");
+
+        for (input, expected) in [
+            ("", false),
+            ("/", true),
+            ("/demo", true),
+            ("demo", false),
+            ("@demo", false),
+            ("", false),
+        ] {
+            launcher.input = input.into();
+            launcher.refresh(&cfg, &ctx, false);
+            assert_eq!(launcher.status(true) == notice, expected, "input: {input:?}");
+        }
+
+        // Everything 恢复后，文件搜索也应清除依赖提示。
+        launcher.input = "/demo".into();
+        launcher.refresh(&cfg, &ctx, false);
+        assert_eq!(launcher.status(true), notice);
+        files.borrow_mut().availability = SearchAvailability::Ready;
+        launcher.refresh(&cfg, &ctx, false);
+        assert_ne!(launcher.status(true), notice);
+    }
+
+    #[test]
+    fn pins_file_rows_by_keyboard_only_while_the_plugin_is_enabled() {
+        let mut cfg = Config::from_text("[plugins]\napp_search = false\nfile_search = false\n");
+        let ctx = Context::default();
+        let path = std::path::PathBuf::from(r"C:\Documents\demo.txt");
+        let mut launcher = Launcher::new(&cfg, 0, &ctx);
+        launcher.input = "/demo".into();
+        launcher.results = vec![SearchResult {
+            title: path.to_string_lossy().into_owned(),
+            command: ResultCommand::Open(AppTarget::File(path.clone())),
+        }];
+        let pin_keys = || {
+            [true, false].into_iter().map(|pressed| egui::Event::Key {
+                key: Key::D,
+                physical_key: None,
+                modifiers: egui::Modifiers::CTRL,
+                pressed,
+                repeat: false,
+            }).collect()
+        };
+        frame(&mut launcher, &cfg, &ctx, Vec::new(), &[]);
+        let action = frame(&mut launcher, &cfg, &ctx, pin_keys(), &[]);
+        let Action::SetPinned(app, true) = action else { panic!("expected pin action") };
+        assert_eq!(app.path, path);
+        assert_eq!(app.name, "demo.txt");
+        assert!(cfg.add_pinned_app(app));
+        let action = frame(&mut launcher, &cfg, &ctx, pin_keys(), &[]);
+        assert!(matches!(action, Action::SetPinned(_, false)));
+        cfg.plugins.set_enabled(keyhelm_plugin_api::pinned_apps::ID, false);
+        assert!(matches!(frame(&mut launcher, &cfg, &ctx, pin_keys(), &[]), Action::Keep));
+        assert_eq!(cfg.pinned_apps.len(), 1);
+    }
+
     #[test]
     fn keeps_the_previous_list_until_the_plugin_answers() {
-        let cfg = Config::from_text("[plugins]\napp_search=false\nscreen_search=false\n");
+        let cfg = Config::from_text("[plugins]\napp_search = false\nscreen_search = false\n");
         let ctx = Context::default();
         let slow = Rc::new(RefCell::new(Slow { loading: true, ..Slow::default() }));
         let mut launcher = Launcher::new(&cfg, 0, &ctx);
@@ -906,7 +1135,7 @@ mod tests {
 
     #[test]
     fn fresh_rows_are_runnable_while_the_plugin_adds_more() {
-        let cfg = Config::from_text("[plugins]\napp_search=false\nscreen_search=false\n");
+        let cfg = Config::from_text("[plugins]\napp_search = false\nscreen_search = false\n");
         let ctx = Context::default();
         let slow = Rc::new(RefCell::new(Slow {
             ids: vec!["a"],

@@ -18,6 +18,22 @@
       ]
     },
     {
+      "id": "file_search",
+      "name_zh": "文件搜索",
+      "name_en": "File Search",
+      "description_zh": "通过 Everything 的本地索引搜索文件和目录。在启动器中以 / 开头输入查询条件。",
+      "description_en": "Search files and folders through the local Everything index. Start your launcher query with /.",
+      "publisher": "KeyHelm",
+      "keywords": "文件 目录 Everything 搜索 file search files folders",
+      "releases": [
+        {
+          "version": "0.1.0",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/file_search-0.1.0-windows-x64.zip"
+        }
+      ]
+    },
+    {
       "id": "screen_search",
       "name_zh": "屏幕标签",
       "name_en": "Screen Labels",
@@ -62,6 +78,29 @@
           "version": "0.1.0",
           "min_host": "0.1.0",
           "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/remap-0.1.0-windows-x64.zip"
+        }
+      ]
+    }
+  ],
+  "additional_plugins": [
+    {
+      "id": "pinned_apps",
+      "name_zh": "固定项目",
+      "name_en": "Pinned Items",
+      "description_zh": "把常用应用、文件、文件夹和脚本固定到启动器首页。在设置中编辑清单，或从搜索结果右键固定。",
+      "description_en": "Pin apps, files, folders, and scripts to the launcher home. Edit the list in Settings or pin a search result from its context menu.",
+      "publisher": "KeyHelm",
+      "keywords": "固定 应用 文件 文件夹 脚本 常用 收藏 启动器 pin pinned favorites apps files folders scripts launcher",
+      "releases": [
+        {
+          "version": "0.1.1",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/plugin-pinned_apps-v0.1.1/pinned_apps-0.1.1-windows-x64.zip"
+        },
+        {
+          "version": "0.1.0",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/plugin-pinned_apps-v0.1.0/pinned_apps-0.1.0-windows-x64.zip"
         }
       ]
     }

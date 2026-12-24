@@ -1,49 +1,49 @@
 # KeyHelm 插件开发
 
-插件 ZIP 在根目录包含 `manifest.ini` 和 Windows x64 的 `plugin.dll`。第三方 ID 使用独立命名空间，例如 `example.clipboard`，整个 ID 最多 31 个 ASCII 字符。每次更改清单或 DLL 后递增版本号。设置键和命令键使用小写字母、数字和下划线。
+插件 ZIP 在根目录包含 `manifest.toml` 和 Windows x64 的 `plugin.dll`。第三方 ID 使用独立命名空间，例如 `example.clipboard`，整个 ID 最多 31 个 ASCII 字符。每次更改清单或 DLL 后递增版本号。设置键和命令键使用小写字母、数字和下划线。
 
 从 [Rust 插件模板](../examples/plugin-starter/) 开始。模板包含动态结果、宿主面板、设置和打包命令。插件使用 `crates/plugin_api` 的 C ABI。KeyHelm 内置 egui，为所有标准面板统一渲染控件和管理窗口。
 
 ## 声明设置与命令
 
-```ini
-id = example.clipboard
-version = 0.1.0
+```toml
+id = "example.clipboard"
+version = "0.1.0"
 abi = 1
-arch = x86_64
-name_zh = 剪贴板历史
-name_en = Clipboard history
+arch = "x86_64"
+name_zh = "剪贴板历史"
+name_en = "Clipboard history"
 
 [setting.history_limit]
-type = integer
-label_zh = 保留条数
-label_en = History limit
+type = "integer"
+label_zh = "保留条数"
+label_en = "History limit"
 default = 50
 min = 1
 max = 500
 
 [setting.remember_images]
-type = boolean
-label_zh = 记录图片
-label_en = Remember images
+type = "boolean"
+label_zh = "记录图片"
+label_en = "Remember images"
 default = false
 
 [setting.mode]
-type = choice
-label_zh = 模式
-label_en = Mode
-default = compact
-options = compact|detailed
+type = "choice"
+label_zh = "模式"
+label_en = "Mode"
+default = "compact"
+options = ["compact", "detailed"]
 
 [command.open]
-label_zh = 打开剪贴板历史
-label_en = Open clipboard history
-shortcut = Ctrl+Shift+F8
+label_zh = "打开剪贴板历史"
+label_en = "Open clipboard history"
+shortcut = "Ctrl+Shift+F8"
 ```
 
-`text` 使用单行文本。`boolean` 使用 `true` 或 `false`，`integer` 提供 `min` 和 `max`，`choice` 用 `|` 隔开合法选项。KM 按插件 ID 和设置键保存用户值。新增字段从 `default` 取值，升级后原值仍符合声明时继续使用。停用或卸载会保留用户设置。
+`text` 使用单行字符串。`boolean` 使用 TOML 布尔值 `true` 或 `false`。`integer` 的默认值、`min` 和 `max` 使用整数。`choice` 的 `options` 使用字符串数组，`default` 取其中一个字符串。KeyHelm 按插件 ID 和设置键保存用户值。新增字段从 `default` 取值，升级后原值仍符合声明时继续使用。停用或卸载会保留用户设置。
 
-命令通过统一输入框搜索，也能在「快捷键」的「插件命令」下拉框中绑定。`shortcut` 是推荐值，由用户决定是否采用。动作的持久化格式是 `{plugin:example.clipboard/open}`。
+命令通过统一输入框搜索，也能在「快捷键」的「执行命令」中绑定。`shortcut` 是推荐值，由用户决定是否采用。TOML 的 `[[map]]` 条目用 `action = "{command:example.clipboard/open}"` 保存绑定。
 
 ## 导出接口
 
@@ -62,10 +62,10 @@ pub extern "C" fn keyhelm_plugin_v1() -> keyhelm_plugin_api::Identity {
 
 ## 动态搜索 onMainPush
 
-```ini
+```toml
 [command.search]
-label_zh = 搜索剪贴板
-label_en = Search the clipboard
+label_zh = "搜索剪贴板"
+label_en = "Search the clipboard"
 main_push = true
 ```
 
@@ -76,6 +76,26 @@ main_push = true
 - 查询和选择可以并发。每条查询只在执行期间借用宿主指针和回调。输入改变或窗口关闭时，宿主丢弃旧结果。
 
 此接口是 KeyHelm 对 uTools 动态结果机制的实现。匹配从显式文本命令开始。 [uTools onMainPush](https://www.u-tools.cn/docs/api-reference/events.html#utools-onmainpush-callback-onselect)
+
+## 文件搜索插件
+
+官方 `file_search` 插件使用 `crates/plugin_api/src/search.rs` 中的异步搜索 ABI，并通过内置的 Everything SDK IPC 查询 Everything 客户端维护的索引。用户在启动器中以 `/` 开头时，后面的文本按 Everything 搜索语法处理。插件只复制绝对路径，宿主负责绘制结果并打开文件或目录。
+
+文件搜索插件还可以导出可选的 `keyhelm_search_status_v1() -> u8`。返回 `0` 表示 Everything 可用，返回 `1` 表示当前没有可用的 Everything 客户端。状态检查应快速返回，查询工作放在会话后台线程中。Everything 客户端未运行时，插件不会安装或管理 Everything Service。
+
+## 固定项目
+
+官方 `pinned_apps` 插件使用独立 ZIP 安装。宿主在启动器首页绘制图标，在设置页编辑有序的 `[[pinned_apps]]` 配置。插件通过 `keyhelm_pinned_paths_v1` 同步返回本次要显示的文件系统条目索引。保留的 `keyhelm_pinned_apps_v1` 入口供旧宿主使用。第三方插件可通过下面的首页区块接口提供自己的卡片。
+
+## 首页区块
+
+在清单顶层声明 `home = true`，并导出 `keyhelm_home_v1() -> *const home::Api`。函数表的定义在 `keyhelm_plugin_api::home`，区块标题来自清单的 `name_zh` 和 `name_en`。
+
+- `query` 接收宿主语言和条目上限。通过同步 `emit` 依次提供条目 ID、标题和可选的图标文件绝对路径。各字段均为 UTF-8。ID 和标题为非空单行文本，同一区块的 ID 应唯一且稳定。回调返回 `0` 时停止提交。插件可以返回空列表。
+- `select` 在用户点击卡片或按下 Enter 后接收条目 ID、宿主语言和唤出启动器前的前台窗口句柄。返回 `DISMISS` 关闭启动器，`KEEP` 保留启动器，`FAILED` 显示操作失败。
+- 查询和点击处理都在线程池调用，插件须允许并发。指针仅在本次调用内有效。插件需在当前查询线程同步发出条目，并在 C ABI 边界内处理 panic。
+
+用户可以在设置里调整首页区块的可见性和顺序。包含构建、打包及导入步骤的 [Windows 工具示例](../examples/home-starter/) 提供可直接测试的区块。
 
 ## 宿主面板
 
@@ -98,7 +118,7 @@ main_push = true
 
 ```powershell
 pwsh.exe -NoProfile -File .\scripts\build-release.ps1 `
-  -PluginManifest .\manifest.ini -PluginDll .\example.dll `
+  -PluginManifest .\manifest.toml -PluginDll .\example.dll `
   -PackageZip .\example.clipboard-0.1.0-windows-x64.zip
 ```
 

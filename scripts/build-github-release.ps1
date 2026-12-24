@@ -16,12 +16,13 @@ $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $output = [IO.Path]::GetFullPath($OutputDirectory, (Get-Location).ProviderPath)
 $assets = Join-Path $output 'assets'
 $targetDirectory = Join-Path $output 'target'
-$officialIds = @('app_search', 'screen_search', 'mouse', 'remap')
+$officialIds = @('app_search', 'file_search', 'screen_search', 'mouse', 'remap', 'pinned_apps')
 
 # 标签必须对应当前源码中的宿主或插件版本。
-$match = [regex]::Match($Tag, '\A(?:plugin-(?<plugin>app_search|screen_search|mouse|remap)-)?v(?<version>\d+\.\d+\.\d+)\z')
+$officialIdPattern = $officialIds -join '|'
+$match = [regex]::Match($Tag, ('\A(?:plugin-(?<plugin>' + $officialIdPattern + ')-)?v(?<version>\d+\.\d+\.\d+)\z'))
 if (-not $match.Success) {
-    throw 'Use a host tag such as v0.1.0 or a plugin tag such as plugin-mouse-v0.1.0.'
+    throw 'Use a host tag in vX.Y.Z form or a plugin tag in plugin-mouse-vX.Y.Z form.'
 }
 $pluginId = $match.Groups['plugin'].Value
 $version = $match.Groups['version'].Value
@@ -40,11 +41,18 @@ try {
     }
 
     $packages = @(foreach ($id in $ids) {
-        $manifest = Join-Path $repositoryRoot "src/plugins/$id/manifest.ini"
-        $manifestText = [IO.File]::ReadAllText($manifest)
-        $manifestVersion = [regex]::Match($manifestText, '(?m)^\s*version\s*=\s*(?<version>\d+\.\d+\.\d+)[ \t\r]*$').Groups['version'].Value
+        $manifest = Join-Path $repositoryRoot "src/plugins/$id/manifest.toml"
+        if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+            throw "Missing plugin manifest '$manifest'."
+        }
+        # 官方 TOML 的版本字段应在顶层，标签校验不读取设置表。
+        $header = ([IO.File]::ReadAllText($manifest) -split '(?m)^[ \t]*\[', 2)[0]
+        $manifestVersion = [regex]::Match($header, '(?m)^[ \t]*version[ \t]*=[ \t]*(?<quote>["''])(?<version>[0-9]+\.[0-9]+\.[0-9]+)\k<quote>[ \t]*(?:#[^\r\n]*)?\r?$').Groups['version'].Value
+        if (!$manifestVersion) {
+            throw "Expected a top-level quoted version in X.Y.Z form in '$manifest'."
+        }
         $crate = 'keyhelm-plugin-' + $id.Replace('_', '-')
-        if (!$manifestVersion -or @($metadata.packages | Where-Object { $_.name -ceq $crate -and $_.version -ceq $manifestVersion }).Count -ne 1) {
+        if (@($metadata.packages | Where-Object { $_.name -ceq $crate -and $_.version -ceq $manifestVersion }).Count -ne 1) {
             throw "The Cargo and plugin manifest versions disagree for '$id'."
         }
         if (!$isHost -and $version -cne $manifestVersion) {
@@ -78,7 +86,7 @@ try {
         $crate = 'keyhelm-plugin-' + $pluginId.Replace('_', '-')
         cargo build --release --locked --offline --package $crate --target-dir $targetDirectory
         $packageArgs = @{
-            PluginManifest = Join-Path $repositoryRoot "src/plugins/$pluginId/manifest.ini"
+            PluginManifest = Join-Path $repositoryRoot "src/plugins/$pluginId/manifest.toml"
             PluginDll = Join-Path $targetDirectory "release/keyhelm_plugin_$pluginId.dll"
             PackageZip = Join-Path $assets $packages[0].file
         }

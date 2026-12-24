@@ -1,0 +1,6 @@
+id = "pinned_apps"
+version = "0.1.1"
+abi = 1
+arch = "x86_64"
+name_zh = "固定项目"
+name_en = "Pinned Items"

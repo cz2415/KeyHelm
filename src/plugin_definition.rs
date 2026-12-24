@@ -1,6 +1,14 @@
 //! ABI v1 插件清单。安装、发现和配置共用相同的字段与校验规则。
 
-pub(crate) const IDS: [&str; 4] = ["app_search", "screen_search", "mouse", "remap"];
+pub(crate) const IDS: [&str; 6] = [
+    "app_search",
+    "file_search",
+    "screen_search",
+    "mouse",
+    "remap",
+    keyhelm_plugin_api::pinned_apps::ID,
+];
+pub(crate) const MANIFEST_FILE: &str = "manifest.toml";
 pub(crate) const MAX_MANIFEST: usize = 16 * 1024;
 pub(crate) const MAX_SETTING_VALUE: usize = 4096;
 
@@ -10,24 +18,31 @@ pub(crate) struct Definition {
     pub version: String,
     pub name_zh: String,
     pub name_en: String,
+    pub home: bool,
     pub settings: Vec<Setting>,
     pub commands: Vec<Command>,
 }
 
 impl Definition {
-    /// 安装器和加载器共同检查清单声明的命令入口。每个符号以零结尾。
+    /// 安装器和加载器共同检查清单声明的可选入口。每个符号以零结尾。
     pub(crate) fn command_exports(&self) -> impl Iterator<Item = &'static [u8]> {
-        use keyhelm_plugin_api::{command, main_push, panel};
+        use keyhelm_plugin_api::{command, home, main_push, panel};
 
         let needs_command = !IDS.contains(&self.id.as_str())
-            && self.commands.iter().any(|entry| !entry.main_push && !entry.panel);
+            && self
+                .commands
+                .iter()
+                .any(|entry| !entry.main_push && !entry.panel);
         let needs_main_push = self.commands.iter().any(|entry| entry.main_push);
         let needs_panel = self.commands.iter().any(|entry| entry.panel);
         [
             needs_command.then_some(command::SYMBOL),
             needs_main_push.then_some(main_push::SYMBOL),
             needs_panel.then_some(panel::SYMBOL),
-        ].into_iter().flatten()
+            self.home.then_some(home::SYMBOL),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -49,7 +64,7 @@ pub(crate) enum SettingKind {
 }
 
 impl Setting {
-    /// 校验默认值和用户配置。文本必须适合保存为 INI 的单行值。
+    /// 校验默认值和用户配置。文本字段只接受单行值。
     pub(crate) fn accepts(&self, value: &str) -> bool {
         if value.len() > MAX_SETTING_VALUE {
             return false;
@@ -121,171 +136,104 @@ pub(crate) fn valid_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-/// 收集一个区段的字段，验证无重复与无未知字段。
-#[derive(Default)]
-struct Fields<'a>(Vec<(&'a str, &'a str)>);
-
-impl<'a> Fields<'a> {
-    /// 只记录当前区段接受的字段，并保留空文本默认值。
-    fn insert(
-        &mut self,
-        key: &'a str,
-        value: &'a str,
-        allowed: &[&str],
-    ) -> Result<(), &'static str> {
-        if !allowed.contains(&key) {
-            return Err("Unknown plugin manifest field.");
-        }
-        if self.get(key).is_some() {
-            return Err("Duplicate plugin manifest field.");
-        }
-        if value.chars().any(char::is_control) {
-            return Err("Plugin manifest values must be single-line text.");
-        }
-        self.0.push((key, value));
-        Ok(())
-    }
-
-    /// 返回字段的原始值；存在但为空的字段仍然算已声明。
-    fn get(&self, key: &str) -> Option<&'a str> {
-        self.0
-            .iter()
-            .find_map(|(name, value)| (*name == key).then_some(*value))
-    }
-
-    /// 读取当前区段必须声明的字段。
-    fn required(&self, key: &str) -> Result<&'a str, &'static str> {
-        self.get(key).ok_or("Incomplete plugin manifest.")
-    }
-
-    /// 显示名称允许省略，给出字段时要求有可显示的字符。
-    fn label(&self, key: &str) -> Result<Option<&'a str>, &'static str> {
-        match self.get(key) {
-            Some("") => Err("Plugin display text cannot be empty."),
-            value => Ok(value),
-        }
-    }
-
-    /// 每个可单独显示的命令与设置都必须提供中英文标签。
-    fn required_label(&self, key: &str) -> Result<String, &'static str> {
-        self.label(key)?
-            .map(str::to_owned)
-            .ok_or("Plugin setting or command needs both display labels.")
-    }
-
-    /// 读取可选能力。旧版清单省略该字段时继续作为普通命令使用。
-    fn capability(&self, key: &str) -> Result<bool, &'static str> {
-        match self.get(key) {
-            Some("true") => Ok(true),
-            None | Some("false") => Ok(false),
-            Some(_) => Err("Plugin command capability must be true or false."),
-        }
-    }
+/// TOML 清单只接受声明过的字段，重复键由解析器拒绝。
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    id: String,
+    version: String,
+    abi: u32,
+    arch: String,
+    name_zh: Option<String>,
+    name_en: Option<String>,
+    #[serde(default)]
+    home: bool,
+    #[serde(default)]
+    setting: ManifestSections<ManifestSetting>,
+    #[serde(default)]
+    command: ManifestSections<ManifestCommand>,
 }
 
-const ROOT_FIELDS: &[&str] = &["id", "version", "abi", "arch", "name_zh", "name_en"];
-const SETTING_FIELDS: &[&str] = &[
-    "type", "label_zh", "label_en", "default", "min", "max", "options",
-];
-const COMMAND_FIELDS: &[&str] = &["label_zh", "label_en", "shortcut", "main_push", "panel"];
+type ManifestSections<T> = std::collections::BTreeMap<String, toml::Spanned<T>>;
 
-enum Section<'a> {
-    Setting(&'a str, Fields<'a>),
-    Command(&'a str, Fields<'a>),
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestSetting {
+    #[serde(rename = "type")]
+    kind: ManifestSettingKind,
+    label_zh: String,
+    label_en: String,
+    default: toml::Value,
+    min: Option<i32>,
+    max: Option<i32>,
+    options: Option<Vec<String>>,
 }
 
-impl<'a> Section<'a> {
-    /// 判断命令和设置区段的类别及标识。
-    fn read(line: &'a str) -> Result<Self, &'static str> {
-        let name = line
-            .strip_prefix('[')
-            .and_then(|name| name.strip_suffix(']'));
-        let (kind, key) = name
-            .and_then(|name| name.split_once('.'))
-            .ok_or("Invalid plugin manifest section.")?;
-        if !valid_key(key) {
-            return Err("Invalid plugin setting or command key.");
-        }
-        match kind {
-            "setting" => Ok(Self::Setting(key, Fields::default())),
-            "command" => Ok(Self::Command(key, Fields::default())),
-            _ => Err("Unknown plugin manifest section."),
-        }
-    }
-
-    /// 依声明顺序追加定义，避免重复键在配置或命令路由时产生歧义。
-    fn complete(
-        self,
-        settings: &mut Vec<Setting>,
-        commands: &mut Vec<Command>,
-    ) -> Result<(), &'static str> {
-        match self {
-            Self::Setting(key, fields) => {
-                if settings.iter().any(|setting| setting.key == key) {
-                    return Err("Duplicate plugin setting key.");
-                }
-                settings.push(parse_setting(key, &fields)?);
-            }
-            Self::Command(key, fields) => {
-                if commands.iter().any(|command| command.key == key) {
-                    return Err("Duplicate plugin command key.");
-                }
-                commands.push(Command {
-                    key: key.to_owned(),
-                    label_zh: fields.required_label("label_zh")?,
-                    label_en: fields.required_label("label_en")?,
-                    shortcut: fields.label("shortcut")?.map(str::to_owned),
-                    main_push: fields.capability("main_push")?,
-                    panel: fields.capability("panel")?,
-                });
-            }
-        }
-        Ok(())
-    }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ManifestSettingKind {
+    Boolean,
+    Integer,
+    Text,
+    Choice,
 }
 
-/// 按设置类型解读元数据，默认值必须满足同样的配置校验。
-fn parse_setting(key: &str, fields: &Fields<'_>) -> Result<Setting, &'static str> {
-    let range = fields.get("min").is_some() || fields.get("max").is_some();
-    let options = fields.get("options");
-    let kind = match fields.required("type")? {
-        "boolean" if !range && options.is_none() => SettingKind::Boolean,
-        "text" if !range && options.is_none() => SettingKind::Text,
-        "integer" if options.is_none() => {
-            let min = fields
-                .required("min")?
-                .parse::<i32>()
-                .map_err(|_| "Invalid integer setting range.")?;
-            let max = fields
-                .required("max")?
-                .parse::<i32>()
-                .map_err(|_| "Invalid integer setting range.")?;
-            if min > max {
-                return Err("Invalid integer setting range.");
-            }
-            SettingKind::Integer { min, max }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestCommand {
+    label_zh: String,
+    label_en: String,
+    shortcut: Option<String>,
+    #[serde(default)]
+    main_push: bool,
+    #[serde(default)]
+    panel: bool,
+}
+
+/// 拒绝空白与控制字符，供显示标签和推荐快捷键共用。
+fn display_text(value: &str) -> Result<(), &'static str> {
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
+        return Err("Plugin display text must be nonempty and fit on one line.");
+    }
+    Ok(())
+}
+
+/// 默认值的 TOML 类型必须与设置类型一致，转换为运行时使用的字符串。
+fn parse_setting(key: String, data: ManifestSetting) -> Result<Setting, &'static str> {
+    let (kind, default) = match (data.kind, data.default, data.min, data.max, data.options) {
+        (ManifestSettingKind::Boolean, toml::Value::Boolean(value), None, None, None) => {
+            (SettingKind::Boolean, value.to_string())
         }
-        "choice" if !range => {
-            let mut choices = Vec::new();
-            for choice in fields.required("options")?.split('|').map(str::trim) {
-                if choice.is_empty()
-                    || choice.len() > MAX_SETTING_VALUE
-                    || choices.iter().any(|value| value == choice)
+        (ManifestSettingKind::Integer, toml::Value::Integer(value), Some(min), Some(max), None)
+            if min <= max =>
+        {
+            (SettingKind::Integer { min, max }, value.to_string())
+        }
+        (ManifestSettingKind::Text, toml::Value::String(value), None, None, None) => {
+            (SettingKind::Text, value)
+        }
+        (ManifestSettingKind::Choice, toml::Value::String(value), None, None, Some(options)) => {
+            let mut seen = std::collections::BTreeSet::new();
+            for option in &options {
+                if option.len() > MAX_SETTING_VALUE
+                    || display_text(option).is_err()
+                    || !seen.insert(option)
                 {
                     return Err("Invalid or duplicate plugin choice option.");
                 }
-                choices.push(choice.to_owned());
             }
-            SettingKind::Choice(choices)
+            (SettingKind::Choice(options), value)
         }
-        _ => return Err("Invalid plugin setting type or fields."),
+        _ => return Err("Plugin setting default or fields do not match its type."),
     };
+    display_text(&data.label_zh)?;
+    display_text(&data.label_en)?;
     let setting = Setting {
-        key: key.to_owned(),
-        label_zh: fields.required_label("label_zh")?,
-        label_en: fields.required_label("label_en")?,
+        key,
         kind,
-        default: fields.required("default")?.to_owned(),
+        default,
+        label_zh: data.label_zh,
+        label_en: data.label_en,
     };
     if !setting.accepts(&setting.default) {
         return Err("Plugin setting default does not match its type or range.");
@@ -293,63 +241,80 @@ fn parse_setting(key: &str, fields: &Fields<'_>) -> Result<Setting, &'static str
     Ok(setting)
 }
 
-/// 解析 UTF-8 清单。兼容没有名称、设置或命令区段的原版官方包。
+/// 设置界面按源文件的声明顺序显示各项，节名的字典顺序不参与排列。
+fn declared_sections<T, U>(
+    entries: ManifestSections<T>,
+    parse_section: impl Fn(String, T) -> Result<U, &'static str>,
+) -> Result<Vec<U>, &'static str> {
+    let mut entries: Vec<_> = entries.into_iter().collect();
+    entries.sort_by_key(|(_, entry)| entry.span().start);
+    entries
+        .into_iter()
+        .map(|(key, entry)| {
+            if !valid_key(&key) {
+                return Err("Invalid plugin setting or command key.");
+            }
+            parse_section(key, entry.into_inner())
+        })
+        .collect()
+}
+
+/// 安装和加载共用 TOML 解码及 ABI 字段校验。
 pub(crate) fn parse(bytes: &[u8]) -> Result<Definition, &'static str> {
     if bytes.len() > MAX_MANIFEST {
         return Err("Plugin manifest is too large.");
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "The manifest must be UTF-8.")?;
-    let mut root = Fields::default();
-    let mut section = None::<Section<'_>>;
-    let mut settings = Vec::new();
-    let mut commands = Vec::new();
-    for line in text
-        .strip_prefix('\u{feff}')
-        .unwrap_or(text)
-        .lines()
-        .map(str::trim)
-    {
-        if line.is_empty() || line.starts_with(['#', ';']) {
-            continue;
-        }
-        if line.starts_with('[') {
-            if let Some(previous) = section.take() {
-                previous.complete(&mut settings, &mut commands)?;
-            }
-            section = Some(Section::read(line)?);
-            continue;
-        }
-        let (key, value) = line.split_once('=').ok_or("Malformed plugin manifest.")?;
-        let (fields, allowed) = match section.as_mut() {
-            None => (&mut root, ROOT_FIELDS),
-            Some(Section::Setting(_, fields)) => (fields, SETTING_FIELDS),
-            Some(Section::Command(_, fields)) => (fields, COMMAND_FIELDS),
-        };
-        fields.insert(key.trim(), value.trim(), allowed)?;
-    }
-    if let Some(last) = section {
-        last.complete(&mut settings, &mut commands)?;
-    }
-    let id = root.required("id")?;
-    if id == "grid" {
+    let data: Manifest = toml::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .map_err(|_| "Malformed plugin TOML manifest.")?;
+    if data.id == "grid" {
         return Err(
             "The standalone grid plugin is retired. Install screen_search to use the grid.",
         );
     }
-    let version = root.required("version")?;
-    if !valid_id(id) || !valid_version(version) {
+    if !valid_id(&data.id) || !valid_version(&data.version) {
         return Err("Unsupported plugin ID or version.");
     }
-    if root.required("abi")? != "1" || root.required("arch")? != "x86_64" {
+    if data.abi != 1 || data.arch != "x86_64" {
         return Err("Incompatible plugin interface or architecture.");
     }
-    let name_zh = root.label("name_zh")?;
-    let name_en = root.label("name_en")?;
+    for text in [&data.name_zh, &data.name_en].into_iter().flatten() {
+        display_text(text)?;
+    }
+    let name_zh = data
+        .name_zh
+        .as_ref()
+        .or(data.name_en.as_ref())
+        .unwrap_or(&data.id)
+        .clone();
+    let name_en = data
+        .name_en
+        .as_ref()
+        .or(data.name_zh.as_ref())
+        .unwrap_or(&data.id)
+        .clone();
+    let settings = declared_sections(data.setting, parse_setting)?;
+    let commands = declared_sections(data.command, |key, data| {
+        display_text(&data.label_zh)?;
+        display_text(&data.label_en)?;
+        if let Some(shortcut) = &data.shortcut {
+            display_text(shortcut)?;
+        }
+        Ok(Command {
+            key,
+            label_zh: data.label_zh,
+            label_en: data.label_en,
+            shortcut: data.shortcut,
+            main_push: data.main_push,
+            panel: data.panel,
+        })
+    })?;
     Ok(Definition {
-        id: id.to_owned(),
-        version: version.to_owned(),
-        name_zh: name_zh.or(name_en).unwrap_or(id).to_owned(),
-        name_en: name_en.or(name_zh).unwrap_or(id).to_owned(),
+        id: data.id,
+        version: data.version,
+        name_zh,
+        name_en,
+        home: data.home,
         settings,
         commands,
     })
@@ -359,19 +324,58 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Definition, &'static str> {
 mod tests {
     use super::*;
 
-    const OLD: &[u8] = b"id=screen_search\nversion=0.1.0\nabi=1\narch=x86_64\n";
-    const EXTENDED: &str = "\u{feff}id=example.note-pad\r\nversion = 2.1.0\nabi = 1\narch = x86_64\n\
-        name_zh=示例记事本\nname_en=Sample Notepad\n\
-        [setting.visible]\nlabel_zh=可见\nlabel_en=Visible\ntype=boolean\ndefault=true\n\
-        [command.show]\nlabel_zh=显示\nlabel_en=Show\nshortcut=ctrl+alt+n\n\
-        [setting.amount]\nlabel_zh=数量\nlabel_en=Amount\ntype=integer\nmin=-3\nmax=10\ndefault=5\n\
-        [setting.note]\nlabel_zh=内容\nlabel_en=Note\ntype=text\ndefault=\n\
-        [setting.mode]\nlabel_zh=模式\nlabel_en=Mode\ntype=choice\noptions=fast | slow\ndefault=fast\n\
-        [command.close]\nlabel_zh=关闭\nlabel_en=Close\n";
+    const MINIMAL: &[u8] = br#"id = "screen_search"
+version = "0.1.0"
+abi = 1
+arch = "x86_64"
+"#;
+    const EXTENDED: &str = r#"id = "example.note-pad"
+version = "2.1.0"
+abi = 1
+arch = "x86_64"
+name_zh = "示例记事本"
+name_en = "Sample Notepad"
+
+[setting.visible]
+label_zh = "可见"
+label_en = "Visible"
+type = "boolean"
+default = true
+
+[command.show]
+label_zh = "显示"
+label_en = "Show"
+shortcut = "ctrl+alt+n"
+
+[setting.amount]
+label_zh = "数量"
+label_en = "Amount"
+type = "integer"
+min = -3
+max = 10
+default = 5
+
+[setting.note]
+label_zh = "内容"
+label_en = "Note"
+type = "text"
+default = ""
+
+[setting.mode]
+label_zh = "模式"
+label_en = "Mode"
+type = "choice"
+options = ["fast", "slow"]
+default = "fast"
+
+[command.close]
+label_zh = "关闭"
+label_en = "Close"
+"#;
 
     #[test]
-    fn keeps_legacy_ids_and_configuration_compatible() {
-        let definition = parse(OLD).unwrap();
+    fn optional_fields_default_without_changing_plugin_identity() {
+        let definition = parse(MINIMAL).unwrap();
         assert_eq!(definition.id, "screen_search");
         assert_eq!(definition.version, "0.1.0");
         assert_eq!(definition.name_zh, "screen_search");
@@ -386,17 +390,18 @@ mod tests {
 
     #[test]
     fn retired_grid_names_replacement() {
-        let old_grid = b"id=grid\nversion=0.1.0\nabi=1\narch=x86_64\n";
+        let old_grid = String::from_utf8_lossy(MINIMAL).replace("screen_search", "grid");
         assert!(!valid_id("grid"));
         assert_eq!(
-            parse(old_grid).unwrap_err(),
+            parse(old_grid.as_bytes()).unwrap_err(),
             "The standalone grid plugin is retired. Install screen_search to use the grid."
         );
     }
 
     #[test]
     fn parses_all_settings_and_commands_in_declaration_order() {
-        let definition = parse(EXTENDED.as_bytes()).unwrap();
+        let with_bom = format!("\u{feff}{}", EXTENDED.replace('\n', "\r\n"));
+        let definition = parse(with_bom.as_bytes()).unwrap();
         assert_eq!(definition.id, "example.note-pad");
         assert_eq!(definition.name_zh, "示例记事本");
         assert_eq!(definition.name_en, "Sample Notepad");
@@ -434,8 +439,12 @@ mod tests {
 
     #[test]
     fn command_capabilities_are_opt_in_and_require_boolean_values() {
-        let extended = EXTENDED.replace("label_en=Show\n", "label_en=Show\nmain_push=true\npanel=false\n")
-            .replace("label_en=Close\n", "label_en=Close\npanel=true\n");
+        let extended = EXTENDED
+            .replace(
+                "[command.show]\n",
+                "[command.show]\nmain_push = true\npanel = false\n",
+            )
+            .replace("[command.close]\n", "[command.close]\npanel = true\n");
         let definition = parse(extended.as_bytes()).unwrap();
         assert!(definition.commands[0].main_push);
         assert!(!definition.commands[0].panel);
@@ -443,10 +452,23 @@ mod tests {
         assert!(!definition.commands[1].main_push);
         assert_eq!(
             definition.command_exports().collect::<Vec<_>>(),
-            [keyhelm_plugin_api::main_push::SYMBOL, keyhelm_plugin_api::panel::SYMBOL]
+            [
+                keyhelm_plugin_api::main_push::SYMBOL,
+                keyhelm_plugin_api::panel::SYMBOL
+            ]
         );
-        assert!(parse(extended.replace("main_push=true", "main_push=1").as_bytes()).is_err());
-        assert!(parse(extended.replace("panel=false", "panel=").as_bytes()).is_err());
+        assert!(parse(
+            extended
+                .replace("main_push = true", "main_push = 1")
+                .as_bytes()
+        )
+        .is_err());
+        assert!(parse(
+            extended
+                .replace("panel = false", "panel = \"false\"")
+                .as_bytes()
+        )
+        .is_err());
     }
 
     #[test]
@@ -468,19 +490,27 @@ mod tests {
         assert!(!valid_id("very_very_long_publisher.plugin.extra"));
         for (field, replacement) in [
             ("abi = 1", "abi = 2"),
-            ("arch = x86_64", "arch = arm64"),
-            ("version = 2.1.0", "version=0.1.0\nversion=1.2.3"),
+            ("abi = 1", "abi = \"1\""),
+            ("arch = \"x86_64\"", "arch = \"arm64\""),
+            (
+                "version = \"2.1.0\"",
+                "version = \"0.1.0\"\nversion = \"1.2.3\"",
+            ),
             ("[command.close]", "[command.show]"),
             ("[setting.mode]", "[setting.amount]"),
             ("[setting.mode]", "[setting.bad.key]"),
             ("[setting.mode]", "[plugin.mode]"),
-            ("default=true", "default=maybe"),
-            ("default=5", "default=100"),
-            ("min=-3", "min=11"),
-            ("min=-3", "unknown=-3"),
-            ("default=fast", "default=missing"),
-            ("fast | slow", "fast | fast"),
-            ("label_en=Show", "label_en="),
+            ("default = true", "default = \"true\""),
+            ("default = 5", "default = 100"),
+            ("default = 5", "default = \"5\""),
+            ("default = \"\"", "default = 123"),
+            ("min = -3", "min = 11"),
+            ("min = -3", "unknown = -3"),
+            ("default = \"fast\"", "default = \"missing\""),
+            ("\"fast\", \"slow\"", "\"fast\", \"fast\""),
+            ("\"fast\", \"slow\"", "\"fast\", \"slow\\n\""),
+            ("label_en = \"Show\"", "label_en = \"\""),
+            ("label_en = \"Show\"", "label_en = \"Show\\t\""),
         ] {
             assert!(
                 parse(EXTENDED.replace(field, replacement).as_bytes()).is_err(),
@@ -489,5 +519,6 @@ mod tests {
         }
         assert!(parse(&[0xff]).is_err());
         assert!(parse(&vec![b' '; MAX_MANIFEST + 1]).is_err());
+        assert!(parse(b"id=screen_search\nversion=0.1.0\nabi=1\narch=x86_64\n").is_err());
     }
 }

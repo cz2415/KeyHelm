@@ -1,0 +1,7 @@
+id = "demo.home"
+version = "0.1.0"
+abi = 1
+arch = "x86_64"
+name_zh = "Windows 工具"
+name_en = "Windows tools"
+home = true

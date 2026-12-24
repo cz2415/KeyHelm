@@ -51,7 +51,7 @@ impl KeyEvent {
         let mut key = msg.wParam.0 as u16;
         if key == VK_PROCESSKEY.0 {
             key = unsafe { ImmGetVirtualKey(msg.hwnd) } as u16;
-            if key == VK_PROCESSKEY.0 {
+            if key == 0 || key == VK_PROCESSKEY.0 {
                 // 部分输入法会在抬起时丢掉原键，改从扫描码恢复。
                 let full_scan = u32::from(scan) | if extended { 0xe000 } else { 0 };
                 key = unsafe { MapVirtualKeyW(full_scan, MAPVK_VSC_TO_VK_EX) } as u16;
@@ -123,31 +123,32 @@ pub(crate) struct Keyboard {
     /// 低 16 位为已送达状态，高 16 位为动作完成后应恢复的已放行状态。
     mods: AtomicU32,
     pending: AtomicU32,
-    /// 钩子已放行、可能随后进入启动器窗口消息队列的键。
-    launcher_passed: Mutex<VecDeque<(u32, u16, bool)>>,
+    /// 低级钩子已放行、随后可能被启动器窗口取到的原按键。
+    launcher_passed: Mutex<VecDeque<(u32, KeyEvent)>>,
 }
 
 impl Keyboard {
-    /// 低级钩子与窗口消息使用同一个系统时间戳。
-    pub(crate) fn note_launcher_passed(&self, key: KeyEvent, time: u32) {
-        let mut passed = self.launcher_passed.lock().unwrap();
-        if passed.len() == 64 {
-            passed.pop_front();
+    /// 记下钩子确实处理过的事件。吞掉的按键不会到达窗口消息队列。
+    pub(crate) fn note_launcher_passed(&self, time: u32, key: KeyEvent) {
+        let mut events = self.launcher_passed.lock().unwrap();
+        if events.len() == 128 {
+            events.pop_front();
         }
-        passed.push_back((time, key.vk, key.up));
+        events.push_back((time, key));
     }
 
-    /// 已通过钩子处理的事件直接交给窗口，避免重复匹配和跨线程等待。
-    pub(crate) fn take_launcher_passed(&self, key: KeyEvent, time: u32) -> bool {
-        let mut passed = self.launcher_passed.lock().unwrap();
-        let Some(index) = passed.iter().position(|&event| event == (time, key.vk, key.up)) else {
-            return false;
-        };
-        passed.remove(index);
+    /// 时间、扫描码和方向相同的原键只匹配一次。IME 可能改写虚拟键，保留的扫描码优先。
+    pub(crate) fn take_launcher_passed(&self, time: u32, key: KeyEvent) -> bool {
+        let mut events = self.launcher_passed.lock().unwrap();
+        let Some(index) = events.iter().position(|&(stamp, seen)| {
+            stamp == time && seen.up == key.up && seen.extended == key.extended
+                && if seen.scan != 0 && key.scan != 0 { seen.scan == key.scan } else { seen.vk == key.vk }
+        }) else { return false };
+        events.remove(index);
         true
     }
 
-    /// 每次关闭启动器时丢弃未被窗口取走的记录。
+    /// 关闭搜索框时清理窗口可能再也取不到的消息。
     pub(crate) fn clear_launcher_passed(&self) {
         self.launcher_passed.lock().unwrap().clear();
     }
@@ -558,6 +559,25 @@ pub fn spawn_loop(rx: Receiver<Cmd>, shared: Arc<Shared>) -> JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 窗口交来的 IME 虚拟键可以不同，只有原事件的物理身份和方向相符才去重。
+    #[test]
+    fn launcher_passed_keys_are_matched_once_by_physical_identity() {
+        let keyboard = Keyboard::default();
+        let enter = KeyEvent { vk: VK_RETURN.0, scan: 0x1c, up: false, extended: false };
+        let process = KeyEvent { vk: VK_PROCESSKEY.0, ..enter };
+
+        keyboard.note_launcher_passed(10, enter);
+        assert!(!keyboard.take_launcher_passed(11, process));
+        assert!(!keyboard.take_launcher_passed(10, process.released()));
+        assert!(!keyboard.take_launcher_passed(10, KeyEvent { extended: true, ..process }));
+        assert!(keyboard.take_launcher_passed(10, process));
+        assert!(!keyboard.take_launcher_passed(10, enter));
+
+        keyboard.note_launcher_passed(20, enter);
+        keyboard.clear_launcher_passed();
+        assert!(!keyboard.take_launcher_passed(20, enter));
+    }
 
     #[test]
     fn absolute_coordinates_map_back_to_the_same_pixel() {

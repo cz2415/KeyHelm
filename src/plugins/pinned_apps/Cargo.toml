@@ -1,0 +1,11 @@
+[package]
+name = "keyhelm-plugin-pinned-apps"
+version = "0.1.1"
+edition = "2021"
+
+[lib]
+name = "keyhelm_plugin_pinned_apps"
+crate-type = ["cdylib"]
+
+[dependencies]
+keyhelm-plugin-api = { path = "../../../crates/plugin_api" }

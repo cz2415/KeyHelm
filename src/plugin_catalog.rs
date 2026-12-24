@@ -54,6 +54,7 @@ impl Catalog {
             .and_then(|bytes| Self::parse(&bytes).ok())
             .or_else(|| Self::parse(BUNDLED).ok())
             .unwrap_or_default()
+            .with_bundled_pinned_apps()
     }
 
     /// 下载并验完完整目录后才更新磁盘缓存，失败时保留之前的数据。
@@ -63,7 +64,18 @@ impl Catalog {
         if let Ok(path) = cache_path() {
             let _ = write_cache(&path, &bytes);
         }
-        Ok(catalog)
+        Ok(catalog.with_bundled_pinned_apps())
+    }
+
+    /// 用随宿主提供的固定应用条目补齐发布前的旧目录，保留其中已有的版本。
+    fn with_bundled_pinned_apps(mut self) -> Self {
+        let id = keyhelm_plugin_api::pinned_apps::ID;
+        if !self.0.iter().any(|entry| entry.id == id) {
+            if let Ok(bundled) = Self::parse(BUNDLED) {
+                self.0.extend(bundled.0.into_iter().filter(|entry| entry.id == id));
+            }
+        }
+        self
     }
 
     /// 使用系统 JSON 解析器，再按 KeyHelm 的目录格式验证字段和发布地址。
@@ -80,20 +92,26 @@ impl Catalog {
         let plugins = root
             .GetNamedArray(&HSTRING::from("plugins"))
             .map_err(|error| error.to_string())?;
-        let count = plugins.Size().map_err(|error| error.to_string())?;
-        if count as usize > IDS.len() {
-            return Err("The official plugin catalog has too many entries.".into());
-        }
-        let mut results: Vec<Entry> = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let json = plugins
-                .GetObjectAt(index)
-                .map_err(|error| error.to_string())?;
-            let plugin = Entry::parse(&json)?;
-            if results.iter().any(|other| other.id == plugin.id) {
-                return Err("Duplicate plugin ID in the catalog.".into());
+        // 旧宿主只读取 plugins 且限制条目数，新增的官方插件写在可选数组中。
+        let additional_key = HSTRING::from("additional_plugins");
+        let additional = root
+            .HasKey(&additional_key)
+            .and_then(|has| has.then(|| root.GetNamedArray(&additional_key)).transpose())
+            .map_err(|error| error.to_string())?;
+        let mut results: Vec<Entry> = Vec::new();
+        for group in std::iter::once(plugins).chain(additional) {
+            let count = group.Size().map_err(|error| error.to_string())?;
+            if count as usize > IDS.len() - results.len() {
+                return Err("The official plugin catalog has too many entries.".into());
             }
-            results.push(plugin);
+            for index in 0..count {
+                let json = group.GetObjectAt(index).map_err(|error| error.to_string())?;
+                let plugin = Entry::parse(&json)?;
+                if results.iter().any(|other| other.id == plugin.id) {
+                    return Err("Duplicate plugin ID in the catalog.".into());
+                }
+                results.push(plugin);
+            }
         }
         Ok(Self(results))
     }
@@ -346,6 +364,20 @@ mod tests {
         assert!(screen.matches("九宫格"));
         assert!(screen.matches("OCR GRID"));
         assert!(!screen.matches("launcher"));
+    }
+
+    /// 旧版缓存和旧版宿主仍能读取原来的目录数组。
+    #[test]
+    fn cached_legacy_catalog_gains_the_bundled_pinned_apps_entry() {
+        let bundled = std::str::from_utf8(BUNDLED).unwrap();
+        let (legacy, _) = bundled.split_once(",\n  \"additional_plugins\"").unwrap();
+        let legacy = format!("{legacy}\n}}");
+        let catalog = Catalog::parse(legacy.as_bytes()).unwrap();
+        assert_eq!(catalog.0.len() + 1, IDS.len());
+        assert_eq!(
+            catalog.with_bundled_pinned_apps().0.last().unwrap().id,
+            keyhelm_plugin_api::pinned_apps::ID,
+        );
     }
 
     #[test]

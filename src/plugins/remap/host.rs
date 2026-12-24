@@ -15,7 +15,7 @@ use keyhelm_plugin_api::remap as wire;
 #[cfg(test)]
 #[path = "src/engine.rs"]
 mod plugin_engine;
-use crate::keys::{self, Chord, Run, Step};
+use crate::keys::{self, Chord, Step};
 
 /// 前台窗口身份由宿主取得。路径不可读时，仍可单独按窗口类名匹配。
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,7 +33,7 @@ pub struct ApplicationScope {
 }
 
 impl ApplicationScope {
-    /// 校验设置界面和 INI 中的范围，空条件不得把规则升级成全局绑定。
+    /// 校验设置界面和 TOML 中的范围，空条件不得把规则升级成全局绑定。
     pub fn new(exe: &str, class: &str, en: bool) -> Result<Self, String> {
         let exe = exe.trim().replace('/', "\\");
         let class = class.trim();
@@ -90,7 +90,7 @@ fn executable_name(path: &str) -> &str {
 }
 
 /// 同一个绝对路径可能带 Win32 长路径前缀，匹配时按普通路径等价处理。
-fn same_executable_path(left: &str, right: &str) -> bool {
+pub(crate) fn same_executable_path(left: &str, right: &str) -> bool {
     fn without_prefix(path: &str) -> (bool, &str) {
         let Some(path) = path.strip_prefix(r"\\?\") else {
             return (path.starts_with(r"\\"), path.strip_prefix(r"\\").unwrap_or(path));
@@ -124,8 +124,6 @@ pub struct Mapping {
 pub enum Target {
     Steps(Vec<Step>),
     Command(Arc<str>),
-    Run(Arc<Run>),
-    Plugin(Arc<crate::commands::PluginCommand>),
 }
 
 /// 将触发键末尾的放行选项拆开, 供解析和设置窗口共用.
@@ -164,14 +162,13 @@ impl Mapping {
     /// 普通命令绑定由宿主执行。Leader、双击和注入动作由重映射插件提供。
     pub fn is_command_binding(&self) -> bool {
         (matches!(&self.target, Target::Steps(steps) if matches!(steps.as_slice(), [Step::Builtin(_)]))
-            || matches!(self.target, Target::Command(_) | Target::Plugin(_)))
+            || matches!(self.target, Target::Command(_)))
             && !self.chord.leader && !self.chord.double
     }
 
     /// 动作里有内置模式时使用第一个模式，沿用快捷键的原有优先级。
     pub fn builtin(&self) -> Option<keys::Builtin> {
         if let Target::Command(id) = &self.target { return crate::commands::mode_for_id(id); }
-        if let Target::Plugin(command) = &self.target { return command.mode(); }
         let Target::Steps(steps) = &self.target else { return None };
         steps.iter().find_map(|step| match step {
             Step::Builtin(mode) => Some(*mode),
@@ -179,11 +176,7 @@ impl Mapping {
         })
     }
 
-    pub fn plugin_command(&self) -> Option<&crate::commands::PluginCommand> {
-        match &self.target { Target::Plugin(command) => Some(command), _ => None }
-    }
-
-    /// 已迁移的绑定直接引用命令的完整标识。
+    /// 命令绑定直接引用命令的完整标识。
     pub fn command_id(&self) -> Option<&str> {
         match &self.target { Target::Command(id) => Some(id), _ => None }
     }
@@ -198,22 +191,14 @@ impl Mapping {
             }
             return Ok(Self { chord, target: Target::Command(Arc::from(id)), pass, scope: None });
         }
-        if let Some(command) = crate::commands::PluginCommand::parse(action) {
-            if pass { return Err(keys::tr(en, "插件命令不支持 [pass]", "Plugin commands do not support [pass]").into()); }
-            return Ok(Self { chord, target: Target::Plugin(Arc::new(command)), pass, scope: None });
+        if pass {
+            return Err(keys::tr(en, "只有用户命令支持放行原键", "Only user commands can pass the original key through").into());
         }
-        let target = match keys::parse_run(action, en)? {
-            Some(run) => Target::Run(Arc::new(run)),
-            None if pass => return Err(keys::tr(en, "[pass] 只用于 {run:...}", "[pass] requires a {run:...} action").to_string()),
-            None => {
-                let steps = keys::parse_action(action, en)?;
-                if steps.is_empty() {
-                    return Err(keys::tr(en, "动作是空的", "the action is empty").to_string());
-                }
-                Target::Steps(steps)
-            }
-        };
-        Ok(Self { chord, target, pass, scope: None })
+        let steps = keys::parse_action(action, en)?;
+        if steps.is_empty() {
+            return Err(keys::tr(en, "动作是空的", "the action is empty").to_string());
+        }
+        Ok(Self { chord, target: Target::Steps(steps), pass, scope: None })
     }
 }
 
@@ -229,7 +214,7 @@ impl Table {
         Self::build_scoped(maps, &[], leader, en)
     }
 
-    /// 全局和指定软件共用触发语法。历史全局配置中的完全重复项仍以最后一条为准。
+    /// 全局和指定软件共用触发语法。重复的全局触发键以最后一条为准。
     pub(crate) fn build_scoped(
         maps: &[(String, String)],
         scoped_maps: &[(ApplicationScope, String, String)],
@@ -253,17 +238,18 @@ impl Table {
             }
         }
         for (n, (scope, trig, act)) in scoped_maps.iter().enumerate() {
+            let location = format!("{} {}", keys::tr(en, "指定软件规则", "Application rule"), n + 1);
             match Mapping::parse(trig, act, leader, en) {
                 Ok(mut mapping) => {
                     mapping.scope = Some(scope.clone());
                     if out.iter().any(|other| other.scope == mapping.scope && same_trigger(other.chord, mapping.chord)) {
                         let error = keys::tr(en, "此软件范围内的触发组合已绑定。", "This trigger is already bound in this application scope.");
-                        errs.push(format!("[map.app.{}] \"{trig}\": {error}", n + 1));
+                        errs.push(format!("{location} \"{trig}\": {error}"));
                     } else {
                         out.push(mapping);
                     }
                 }
-                Err(error) => errs.push(format!("[map.app.{}] \"{trig}\": {error}", n + 1)),
+                Err(error) => errs.push(format!("{location} \"{trig}\": {error}")),
             }
         }
         out.sort_by_key(|m| {
@@ -327,7 +313,7 @@ fn find(t: &Table, window: WindowIdentity<'_>, key: u16, mods: u16, leader: bool
             Target::Steps(_) => keys::mod_classes(chord.mods) & !classes == 0,
             // 官方模式命令沿用原 {keyhelm:...} 规则，允许额外按住修饰键。
             Target::Command(_) if m.builtin().is_some() => keys::mod_classes(chord.mods) & !classes == 0,
-            Target::Command(_) | Target::Run(_) | Target::Plugin(_) => {
+            Target::Command(_) => {
                 // 保留通用映射忽略主键所属类别的规则. 指定左右侧时还要排除该类别多余的另一侧.
                 let own = keys::mod_bit(key).unwrap_or(0);
                 let mut sided_classes = u16::from(keys::mod_classes(required_sides));
@@ -354,13 +340,14 @@ impl Remap {
     /// 仅为已启用的插件创建高级重映射会话。
     pub fn with_plugin(leader: Option<u16>, wait: u32, enabled: bool) -> Self {
         let runtime = enabled.then(|| {
+            #[cfg(test)]
+            let api = Some(plugin_engine::API);
+            #[cfg(not(test))]
             let api = (|| {
                 let module = crate::plugin_host::module("remap")?;
                 let entry: unsafe extern "C" fn() -> wire::Api = unsafe { module.symbol(b"keyhelm_remap_v1\0")? };
                 Some(unsafe { entry() })
             })();
-            #[cfg(test)]
-            let api = api.or(Some(plugin_engine::API));
             let api = api?;
             let state = unsafe { (api.new)(leader.unwrap_or(u16::MAX), wait) };
             (!state.is_null()).then_some((api, state))
@@ -458,7 +445,7 @@ unsafe extern "C" fn query<F>(context: *const c_void, key: u16, mods: u16, leade
     let mapping = &table.maps[index];
     let kind = if mapping.builtin().is_some() {
         wire::MODE
-    } else if matches!(mapping.target, Target::Command(_) | Target::Run(_) | Target::Plugin(_)) {
+    } else if matches!(mapping.target, Target::Command(_)) {
         wire::RUN
     } else {
         wire::MAP
@@ -514,7 +501,7 @@ mod tests {
         let (table, errors) = Table::build_scoped(&[("ctrl+j".into(), "left".into())], &rules, None, true);
         assert_eq!(table.maps.len(), 3);
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("[map.app.2]"));
+        assert!(errors[0].contains("Application rule 2"));
     }
 
     // 测试里的用例都是中文的报错
@@ -771,7 +758,7 @@ mod tests {
 
     #[test]
     fn run_requires_exact_modifiers_and_a_physical_press() {
-        let values = [("ctrl+del".into(), "{run:tool.exe}".into()), ("esc [pass]".into(), "{run:tool.exe}".into())];
+        let values = [("ctrl+del".into(), "{command:user.tool}".into()), ("esc [pass]".into(), "{command:user.tool}".into())];
         let (table, errors) = Table::build(&values, None, true);
         assert!(errors.is_empty());
         let mut state = Remap::new(None);
@@ -784,7 +771,7 @@ mod tests {
 
     #[test]
     fn run_double_tap_reads_the_clock_on_the_first_press() {
-        let values = [("esc*2 [pass]".into(), "{run:tool.exe}".into())];
+        let values = [("esc*2 [pass]".into(), "{command:user.tool}".into())];
         let (table, errors) = Table::build(&values, None, true);
         assert!(errors.is_empty());
         let mut state = Remap::new(None);
@@ -830,7 +817,7 @@ mod tests {
 
     #[test]
     fn run_rejects_an_extra_side_except_when_it_is_the_main_key() {
-        let t = table(&[("lctrl+j", "{run:tool.exe}"), ("rctrl+lctrl", "{run:tool.exe}"), ("ctrl+k", "{run:tool.exe}")]);
+        let t = table(&[("lctrl+j", "{command:user.tool}"), ("rctrl+lctrl", "{command:user.tool}"), ("ctrl+k", "{command:user.tool}")]);
         let mut r = Remap::new(None);
         let left = keys::trigger_mod(0xa2);
         let right = keys::trigger_mod(0xa3);
@@ -846,7 +833,7 @@ mod tests {
 
     #[test]
     fn a_sided_leader_as_main_does_not_count_as_its_own_prefix() {
-        let values = [("rctrl+leader".into(), "{run:tool.exe}".into())];
+        let values = [("rctrl+leader".into(), "{command:user.tool}".into())];
         let (t, errors) = Table::build(&values, Some(0xa2), true);
         assert!(errors.is_empty());
         let mut r = Remap::new(Some(0xa2));

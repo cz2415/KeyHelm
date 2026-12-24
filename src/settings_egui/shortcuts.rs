@@ -102,7 +102,7 @@ impl ScopeForm {
         })
     }
 
-    /// 与 INI 使用同一个校验规则，确保 UI 保存的范围能在重启后读回。
+    /// 与 TOML 使用同一个校验规则，确保 UI 保存的范围能在重启后读回。
     fn parse(&self, en: bool) -> Result<Option<ApplicationScope>, String> {
         if self.application {
             ApplicationScope::new(&self.exe, &self.class, en).map(Some)
@@ -741,11 +741,23 @@ mod tests {
 
     /// 独立命令规则无需真实插件或前台窗口，适合验证设置草稿。
     fn command_bindings() -> Config {
-        Config::from_text(concat!(
-            "[command.user.note]\naction = {run:notepad.exe}\n",
-            "[map]\n1 = f8 > {command:user.note}\n2 = f9 > {command:user.note}\n",
-            "[map.app.1]\nexe = calc.exe\ntrigger = f8\naction = {command:user.note}\n",
-        ))
+        Config::from_text(r#"
+[command."user.note"]
+program = "notepad.exe"
+
+[[map]]
+trigger = "f8"
+action = "{command:user.note}"
+
+[[map]]
+trigger = "f9"
+action = "{command:user.note}"
+
+[[map]]
+exe = "calc.exe"
+trigger = "f8"
+action = "{command:user.note}"
+"#)
     }
 
     #[test]

@@ -1,0 +1,15 @@
+[package]
+name = "keyhelm-plugin-file-search"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "keyhelm_plugin_file_search"
+crate-type = ["cdylib"]
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+keyhelm-plugin-api = { path = "../../../crates/plugin_api" }
+
