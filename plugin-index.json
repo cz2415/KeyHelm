@@ -11,6 +11,11 @@
       "keywords": "应用 软件 拼音 启动器 apps application launcher pinyin search",
       "releases": [
         {
+          "version": "0.1.1",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.1/app_search-0.1.1-windows-x64.zip"
+        },
+        {
           "version": "0.1.0",
           "min_host": "0.1.0",
           "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/app_search-0.1.0-windows-x64.zip"
@@ -26,6 +31,11 @@
       "publisher": "KeyHelm",
       "keywords": "文件 目录 Everything 搜索 file search files folders",
       "releases": [
+        {
+          "version": "0.1.1",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.1/file_search-0.1.1-windows-x64.zip"
+        },
         {
           "version": "0.1.0",
           "min_host": "0.1.0",
@@ -43,6 +53,11 @@
       "keywords": "屏幕 控件 标签 文字识别 九宫格 OCR grid hints screen mouse",
       "releases": [
         {
+          "version": "0.1.1",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.1/screen_search-0.1.1-windows-x64.zip"
+        },
+        {
           "version": "0.1.0",
           "min_host": "0.1.0",
           "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/screen_search-0.1.0-windows-x64.zip"
@@ -59,6 +74,11 @@
       "keywords": "鼠标 指针 点击 拖拽 滚动 mouse keyboard click drag scroll pointer",
       "releases": [
         {
+          "version": "0.1.1",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.1/mouse-0.1.1-windows-x64.zip"
+        },
+        {
           "version": "0.1.0",
           "min_host": "0.1.0",
           "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.0/mouse-0.1.0-windows-x64.zip"
@@ -74,6 +94,11 @@
       "publisher": "KeyHelm",
       "keywords": "重映射 快捷键 双击 按键序列 leader hotkey remap shortcut double tap",
       "releases": [
+        {
+          "version": "0.1.1",
+          "min_host": "0.1.0",
+          "url": "https://github.com/cz2415/KeyHelm/releases/download/v0.1.1/remap-0.1.1-windows-x64.zip"
+        },
         {
           "version": "0.1.0",
           "min_host": "0.1.0",
