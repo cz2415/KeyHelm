@@ -370,8 +370,9 @@ mod tests {
     #[test]
     fn cached_legacy_catalog_gains_the_bundled_pinned_apps_entry() {
         let bundled = std::str::from_utf8(BUNDLED).unwrap();
-        let (legacy, _) = bundled.split_once(",\n  \"additional_plugins\"").unwrap();
-        let legacy = format!("{legacy}\n}}");
+        // 目录文件可能使用 LF 或 CRLF，按字段截断比匹配换行序列稳定。
+        let (legacy, _) = bundled.split_once("\"additional_plugins\"").unwrap();
+        let legacy = format!("{}\n}}", legacy.trim_end().trim_end_matches(','));
         let catalog = Catalog::parse(legacy.as_bytes()).unwrap();
         assert_eq!(catalog.0.len() + 1, IDS.len());
         assert_eq!(
