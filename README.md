@@ -1,79 +1,233 @@
 # KeyHelm
 
-[下载与使用说明（简体中文）](README.zh-CN.md) · [Download for Windows x64](https://github.com/cz2415/KeyHelm/releases/latest)
+**Keyboard-first Windows launcher and plugin platform**
 
-KeyHelm lets you launch apps and control Windows from the keyboard. Press `Ctrl` and `Alt` together, then release both keys to open the launcher. Add the plugins you need for app search, screen labels, pointer control, or key remapping.
+[简体中文](README.zh-CN.md)
 
-## Get started
+[![Windows x64](https://img.shields.io/badge/Windows-11%20%7C%20x64-2563eb?style=flat-square)](https://github.com/cz2415/KeyHelm/releases/latest)
+[![Plugins](https://img.shields.io/badge/official%20plugins-6-14b8a6?style=flat-square)](#official-plugins)
 
-1. Open the [latest release](https://github.com/cz2415/KeyHelm/releases/latest) and download **KeyHelm.exe** from **Assets**. KeyHelm runs directly on Windows x64 and was tested on Windows 11.
-2. Double-click the EXE to start KeyHelm in the system tray and show a running notification. Click the tray icon to open Settings. To switch the interface to English, open **基本控制 → 界面语言**, choose **English**, and save. Open **Settings → Plugins → Marketplace**, select **Application search**, and click **Install**.
-3. Press and release `Ctrl` + `Alt`, type part of an app name, and press `Enter` to launch it. Use `↑` and `↓` to move through the results.
+Press and release `Ctrl` + `Alt` to open KeyHelm. Search for an app, file, command, or plugin result, then press `Enter`. Install the plugins you need for pointer control, screen labels, pinned items, or key remapping.
 
-KeyHelm runs in the system tray when you close Settings. Click the tray icon to reopen Settings, or right-click it and choose **Exit** to stop KeyHelm. Use `KeyHelm.exe --background` for silent startup or `KeyHelm.exe settings` to open Settings directly.
+## Interface preview
 
-The launcher hotkey also works while Settings is open; the launcher appears on top, and opening Settings puts the launcher away. The launcher and Settings appear fully drawn, without a fade-in or a blank flash. If the interface fails to start, KeyHelm reports it as a tray notification. Drag the left or right edge of the launcher to change its width; the height always follows the content. The width is kept until KeyHelm exits. While a search plugin is still working, the launcher keeps the previous results on screen instead of flashing **No matching results**; the message appears only once the search has finished with nothing to show.
+These screenshots come from the current Chinese interface.
 
-Choose the app theme in **Settings → Appearance**. To adjust screen label colors, fonts, or spacing, open **Settings → Plugins → Installed → Screen Labels** and choose **Save label appearance** after previewing your changes.
+<table>
+  <tr>
+    <td><img src="docs/screenshots/settings-general-zh.png" alt="KeyHelm general settings" width="440"></td>
+    <td><img src="docs/screenshots/plugins-marketplace-zh.png" alt="KeyHelm plugin marketplace" width="440"></td>
+  </tr>
+  <tr>
+    <td align="center">General settings</td>
+    <td align="center">Plugin marketplace</td>
+  </tr>
+</table>
 
-**Save settings** applies your changes, briefly shows **Settings saved**, and keeps the current page open. Select **Close** when you're done.
+## KeyHelm at a glance
 
-## Commands
+| Entry | What it does |
+| --- | --- |
+| `Ctrl` + `Alt` | Opens the launcher for apps, files, commands, and plugin results |
+| `@` | Searches commands such as `@user.open-notes` |
+| `/` | Enters file search, for example `/report` |
+| `Right Win` | Enters screen labels or keyboard mouse mode |
+| `Space` | Default Leader key for Advanced remapping |
 
-Open **Settings → Commands** to create a user command or add search aliases to a plugin command. Enter the program or path and its arguments separately. For a PowerShell script, enter `powershell.exe` and arguments such as `-NoProfile -File "D:\Scripts\task.ps1"`. Separate aliases with commas and choose **Save settings**.
+| Official plugin | Use it for | Configuration |
+| --- | --- | --- |
+| Application search | Find and launch installed apps | None |
+| File search | Search files and folders | Everything must be running |
+| Pinned items | Keep frequently used items on the launcher home | Add pinned items |
+| Screen labels | Click controls by typing labels and use the grid | Label appearance is configurable |
+| Keyboard mouse | Move, click, scroll, and drag with the keyboard | Pointer speed is configurable |
+| Advanced remapping | Configure Leader chords, sequences, and double taps | Leader delay and shortcuts are configurable |
 
-User command IDs such as `user.open-notes` are editable. Renaming a command updates its existing shortcuts. The optional **Display name** appears in search results and can use any language. Plugin command IDs, such as `screen_search/grid`, come from the plugin. Edit their aliases in KeyHelm.
+## Download and install
 
-Type `@` in the launcher to list commands, then type their full name, display name, or an alias. An exact alias appears ahead of partial matches. Use `↑` and `↓` to select a result and `Enter` to run it. Command search works without the Application search plugin.
+### Install KeyHelm
 
-**Advanced remapping** uses the same Leader rules in KeyHelm and other apps. With the default bindings, hold `Space` and press `H` / `L` to move the text cursor, `J` / `K` to move through results, or `O` to open. Holding Leader does not repeat its original key. Releasing it sends that key once to the foreground window only if you pressed no other key while holding it. While composing in the launcher search box, the input method handles native `Space`, the arrow keys, and `Enter`. After selecting a candidate and releasing `Space`, Space Leader shortcuts work again.
+1. Open the [latest release](https://github.com/cz2415/KeyHelm/releases/latest).
+2. Download `KeyHelm.exe` from **Assets**.
+3. Double-click it. KeyHelm stays in the system tray.
+4. Click the tray icon to open Settings, then install the official plugins you need from **Plugins → Marketplace**.
 
-Plugins can supply dynamic results through `onMainPush`. For example, after installing the starter plugin, enter `@demo.snippets/search meeting` to see results as you type. Panels open inside the launcher. Use **Detach window** to move a panel into its own window, **Return to launcher** to move it back, or `Esc` to leave it.
+KeyHelm runs on Windows x64 and has been tested on Windows 11. Closing Settings leaves KeyHelm running in the tray. Right-click the tray icon to exit.
 
-Choose **Run command** in **Settings → Shortcuts** to bind a command to a shortcut, including Leader and double-tap shortcuts when Advanced remapping is enabled. Search by alias when selecting a command. KeyHelm saves its full name, so alias changes leave shortcuts valid.
+### Install official plugins
 
-## Shortcut scope
+1. Open **Settings → Plugins → Marketplace**.
+2. Search for a plugin and read its description.
+3. Click **Install** and wait for the operation to finish.
+4. Open **Installed** to enable, disable, update, or uninstall plugins.
 
-In **Settings → Shortcuts**, use **Record** and press the desired key combination in the Settings window. Press and release a modifier by itself to record it. With Advanced remapping enabled, hold the Leader key and press another key to record a Leader shortcut.
+For offline installation, download a plugin ZIP from [Releases](https://github.com/cz2415/KeyHelm/releases), then choose **Installed → Import local ZIP**.
 
-Text fields in the launcher, Settings, and plugin windows support the system clipboard and bound Leader editing shortcuts.
-
-Choose **Global** to use a shortcut in any app, including the launcher and plugin windows. Choose **Specific application** to match an EXE filename, an absolute EXE path, a Windows window class, or both conditions together. **Choose an open window** can fill in its executable and class. If several bindings match, KeyHelm tries EXE + Class, EXE, Class, then Global. A full path takes precedence over a filename at the same scope. The launcher's own trigger and the screen mode's emergency exit remain reserved.
-
-Windows can block input to an elevated target when KeyHelm runs without elevation. Shortcuts cannot intercept the secure desktop or Ctrl+Alt+Delete.
+Plugin DLLs run inside the KeyHelm process. Install ZIPs only from sources you trust. Some plugin updates require restarting KeyHelm before they load completely.
 
 ## Official plugins
 
-| Plugin | What you can do | Package name |
-| --- | --- | --- |
-| Application search | Find and launch apps by name or pinyin. | `app_search-…-windows-x64.zip` |
-| File search | Search indexed files through Everything. Type `/` in the launcher. | `file_search-…-windows-x64.zip` |
-| Pinned items | Keep frequently used apps, files, folders, and scripts under the search box. | `pinned_apps-…-windows-x64.zip` |
-| Screen labels | Click visible controls or screen text by typing labels. Use the grid to reach a point on the screen. | `screen_search-…-windows-x64.zip` |
-| Keyboard mouse | Move, click, scroll, and drag with the keyboard. | `mouse-…-windows-x64.zip` |
-| Advanced remapping | Map key combinations, leader sequences, and double taps to actions. | `remap-…-windows-x64.zip` |
+### 1. Application search
 
-The file search plugin uses the local Everything index. KeyHelm checks Everything when the plugin is enabled. Start your query with `/` in the launcher to search files and folders. If Everything is unavailable, the launcher shows a message only while using `/` to search files.
+Find installed Windows applications by name, pinyin, or initials.
 
-With **Pinned items** enabled, right-click a file or folder in the search results and choose **Pin to launcher**, or select the result and press `Ctrl+D`. When the search box is empty, hover over a pinned icon or select it with the arrow keys to see its name and path. Click the icon or press `Enter` on the selected item to open it. Folders open in Explorer. Files, including scripts, use their Windows file associations. In **Settings → Pinned items**, add files or folders, rename entries, change their order, or update their paths. Changes take effect when you save. The list is kept when you disable the plugin.
+**Use it**
 
-Plugins can add sections to the launcher home page. In **Settings → Launcher home**, choose which sections to display and in what order. With an empty search box, use `↑` / `↓` to move between sections and `←` / `→` to move between their cards. See the [home section plugin example](examples/home-starter/).
+1. Press and release `Ctrl` + `Alt`.
+2. Type an app name such as `code`, `微信`, or `vs`.
+3. Use `↑` / `↓` to select a result and press `Enter` to launch it.
 
-In **Marketplace**, search for a plugin, read its details, and choose **Install** or **Update**. The **Installed** tab shows your plugins, their settings, and the options to enable, disable, or uninstall them. For offline installation, download a plugin ZIP from [Releases](https://github.com/cz2415/KeyHelm/releases) and choose **Installed → Import local ZIP**. Select the ZIP file as downloaded.
+**Configuration**
 
-### Try the defaults
+No additional configuration is required after installation.
 
-- **Screen labels.** Tap `Right Win`, then type the label on the control you want to click. Press `Tab` to switch between controls and screen text, `G` for the grid, or `Esc` to exit.
-- **Keyboard mouse.** Hold `Right Win` and use `W A S D` to move the pointer. Press `Q` for a left click or `E` for a right click while holding it.
-- **Advanced remapping.** Hold `Space` and press `H J K L` for arrow keys. Edit shortcut assignments in **Settings → Shortcuts**.
+### 2. File search
+
+Search files and folders through the local Everything index.
+
+**Use it**
+
+1. Install and run [Everything](https://www.voidtools.com/).
+2. Press and release `Ctrl` + `Alt`.
+3. Type `/` followed by a query such as `/report`, `/*.pdf`, or `/project docs`.
+4. Press `Enter` on a result to open the file or folder.
+
+**Configuration**
+
+Everything maintains the local index and KeyHelm queries and opens the results. The plugin asks you to start Everything when its client is unavailable.
+
+### 3. Pinned items
+
+Keep frequently used apps, files, folders, and scripts on the launcher home.
+
+**Use it**
+
+- Open **Settings → Pinned items**, then choose **Add file** or **Add folder**.
+- Right-click a search result and choose **Pin to launcher**.
+- Select a result and press `Ctrl` + `D` to pin it.
+- With an empty search box, click a pinned icon or select it with the arrow keys and press `Enter`.
+
+**Configuration**
+
+Settings lets you edit display names, relocate paths, move items, and remove items. Choose **Save settings** after editing. The pinned list remains available after the plugin is disabled.
+
+### 4. Screen labels
+
+Put letter labels over controls, text fields, and screen text. Type a label to click or focus the target without searching for it with the mouse.
+
+![Screen labels settings](docs/screenshots/plugin-screen-labels-zh.png)
+
+**Use it**
+
+1. Tap `Right Win` to enter label mode.
+2. Type the letter beside a control to click or focus it.
+3. Press `Tab` to switch between controls and screen text.
+4. Press `G` to enter the grid and locate any point on the screen.
+5. Press `Esc` to exit.
+
+**Configuration**
+
+Open **Settings → Plugins → Installed → Screen labels** to adjust label colors, font, size, spacing, and corner radius. Preview the result and choose **Save label appearance**.
+
+### 5. Keyboard mouse
+
+Move the pointer, click, scroll, and drag from the keyboard.
+
+![Keyboard mouse settings](docs/screenshots/plugin-keyboard-mouse-zh.png)
+
+**Use it**
+
+- Hold `Right Win` and use `W` `A` `S` `D` to move the pointer.
+- Press `Q` for a left click and `E` for a right click.
+- Use the scroll and drag bindings for scrolling and held-pointer actions.
+- Release `Right Win` to leave the current action.
+
+**Configuration**
+
+Open **Settings → Plugins → Installed → Keyboard mouse** and edit **Pointer speed (%)**. The allowed range is `10–400`, with `100` as the default.
+
+Some elevated applications block input sent by a non-elevated process. If pointer movement or clicks fail in a particular application, right-click `KeyHelm.exe` and choose **Run as administrator**.
+
+### 6. Advanced remapping
+
+Map Leader chords, key sequences, and double taps to keystrokes, mouse actions, or programs.
+
+![Advanced remapping settings](docs/screenshots/plugin-remap-zh.png)
+
+**Use it**
+
+The default Leader key is `Space`. Hold `Space` and press another key to run a chord.
+
+| Chord | Default action |
+| --- | --- |
+| `Space` + `H` / `L` | Move the text cursor left / right |
+| `Space` + `J` / `K` | Move the selected item down / up |
+| `Space` + `O` | Open the current result |
+| Double-tap `Space` + `D` | Select the current line and delete it |
+
+When the launcher is composing text, the input method handles native `Space`, arrow keys, and `Enter`. Leader shortcuts resume after the candidate is selected and `Space` is released.
+
+**Configuration**
+
+Open **Settings → Plugins → Installed → Advanced remapping** and edit **Leader delay (ms)**. The allowed range is `0–500`, with `0` as the default.
+
+In **Settings → Shortcuts**, choose **Run command** to bind a chord to any command. With Advanced remapping enabled, you can also record Leader and double-tap shortcuts.
+
+**Example one, Leader chords**
+
+```toml
+[[map]]
+trigger = "leader+h"
+action = "left"
+
+[[map]]
+trigger = "leader+o"
+action = "end enter"
+```
+
+**Example two, double tap**
+
+```toml
+[[map]]
+trigger = "leader+d*2"
+action = "home shift+end shift+right delete"
+```
+
+**Example three, launch a program**
+
+Create `user.open-notes` in **Settings → Commands** and set its program to `notepad.exe`. Bind that command in **Settings → Shortcuts**, or add this map entry:
+
+```toml
+[[map]]
+trigger = "leader+n"
+action = "{command:user.open-notes}"
+```
+
+## Commands and shortcuts
+
+Type `@` in the launcher to list commands. Continue with a command ID, display name, or alias, then press `Enter`. Command search is always available.
+
+Open **Settings → Commands** to create a user command or add aliases to plugin commands. Enter the program and arguments separately. For a PowerShell script, use `powershell.exe` as the program and arguments such as `-NoProfile -File "D:\Scripts\task.ps1"`.
+
+In **Settings → Shortcuts**, choose **Record** and press the desired combination. A shortcut can be global or limited to an EXE filename, absolute path, or window class.
+
+Windows can block input sent to an elevated target when KeyHelm runs without elevation. The secure desktop and `Ctrl` + `Alt` + `Delete` remain under Windows control.
+
+## Common launch modes
+
+```powershell
+# Start silently in the system tray
+KeyHelm.exe --background
+
+# Open Settings directly
+KeyHelm.exe settings
+```
 
 Settings are stored in `%APPDATA%\KeyHelm\KeyHelm.toml`. Installed plugins are stored under `%LOCALAPPDATA%\KeyHelm\plugins`.
 
-Each shortcut is a `[[map]]` entry with a `trigger` and an `action`. Add `exe`, `class`, or both to limit it to matching windows.
+## Build and develop
 
-## Build from source
-
-Install the Rust MSVC toolchain, Visual Studio Build Tools with the C++ workload and Windows SDK, and PowerShell 7. In the repository root, run the following commands.
+Read the [plugin development guide](docs/plugin-development.md), start with the [Rust plugin template](examples/plugin-starter/), or see the [release script guide](scripts/README.md).
 
 ```powershell
 cargo fetch --locked
@@ -81,6 +235,17 @@ cargo test --offline --workspace
 pwsh -NoProfile -File .\scripts\build-release.ps1
 ```
 
-The release build writes `KeyHelm.exe` to `target\release\` and the official plugin ZIPs to `target\release\plugins\`. See the [release guide](scripts/README.md) for packaging and signing, or start with the [Rust plugin template](examples/plugin-starter/) and [plugin developer guide](docs/plugin-development.md).
+## Automatic GitHub Actions releases
+
+The repository includes a **Release** workflow. Update the versions in `Cargo.toml` and the official plugin manifests, commit to `main`, then push a version tag. GitHub Actions runs the tests, builds Windows x64 artifacts, packages the official plugin ZIPs, publishes the GitHub Release, and updates `plugin-index.json`.
+
+```powershell
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+Use `vX.Y.Z` for a host release. Use a tag such as `plugin-mouse-vX.Y.Z` for a single official plugin. To retry an interrupted release, open **Actions → Release → Run workflow** and enter the existing tag.
+
+Set the repository secret `KEYHELM_PLUGIN_SIGNING_KEY_PEM` to an ECDSA P-256 private-key PEM to sign plugin ZIPs. Without the secret, the workflow still creates ZIPs without plugin signatures. See the [release script guide](scripts/README.md) for signing details.
 
 Report bugs and request features in [GitHub Issues](https://github.com/cz2415/KeyHelm/issues).
